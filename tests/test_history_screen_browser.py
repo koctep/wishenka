@@ -158,6 +158,11 @@ def _hx(page: CdpPage, **settings: Any) -> None:
 
 
 def _go_history(page: CdpPage, locale: SupportedLocale, *, timeout: float = 5.0) -> None:
+    page.wait_for(
+        "history navigation",
+        f"!!document.querySelector({json.dumps(NAV_HISTORY)})",
+        timeout=timeout,
+    )
     page.click(NAV_HISTORY)
     title = json.dumps(t("miniapp.history.title", locale))
     page.wait_for(

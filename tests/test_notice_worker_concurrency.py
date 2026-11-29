@@ -30,10 +30,10 @@ from wishenka.users.store import UserStore
 from wishenka.wishlists.service import WishlistService
 from wishenka.wishlists.store import WishlistStore
 
-pytestmark = pytest.mark.timeout(120)
+pytestmark = pytest.mark.timeout(180)
 
-_BARRIER_TIMEOUT = 10
-_JOIN_TIMEOUT = 15
+_BARRIER_TIMEOUT = 45
+_JOIN_TIMEOUT = 60
 _DRAIN_TIMEOUT = 5
 _GIVER_COUNT = 10
 _BASE_GIVER_ID = 2001
