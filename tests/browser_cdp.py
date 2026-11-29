@@ -653,6 +653,8 @@ class CdpPage:
 
 _LIVE_BROWSERS: set[subprocess.Popen[bytes]] = set()
 TERMINATE_TIMEOUT = 5.0
+# Several workers launch Chromium together on a CI runner; 10 s is not enough.
+DEBUG_PORT_TIMEOUT = 30.0
 
 
 def launch_chromium(command: Sequence[str]) -> subprocess.Popen[bytes]:
@@ -751,7 +753,7 @@ class CdpBrowser:
         )
         self._process = process
         port_file = profile / "DevToolsActivePort"
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + DEBUG_PORT_TIMEOUT
         port = read_debug_port(port_file)
         while port is None and time.monotonic() < deadline:
             if process.poll() is not None:
@@ -762,7 +764,9 @@ class CdpBrowser:
             port = read_debug_port(port_file)
         if port is None:
             self.stop()
-            raise AssertionError("Chromium debugging endpoint did not start within 10 s")
+            raise AssertionError(
+                f"Chromium debugging endpoint did not start within {DEBUG_PORT_TIMEOUT:.0f} s"
+            )
         self._debug_url = f"http://127.0.0.1:{port}"
 
     def ensure_alive(self) -> None:

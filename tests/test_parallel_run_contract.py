@@ -140,6 +140,16 @@ def test_choose_workers(cpu: int, mem_mb: int, fast: bool, expected: set[int]) -
     )
 
 
+def test_hosted_runner_caps_workers_unless_overridden() -> None:
+    support = _support()
+    assert support.runner_worker_cap({}) is None
+    assert support.runner_worker_cap({"GITLAB_CI": "true"}) == 2
+    assert support.runner_worker_cap({"GITHUB_ACTIONS": "true"}) == 2
+    assert support.runner_worker_cap({"CI": "true"}) is None
+    workers, warning = support.plan_workers({"GITLAB_CI": "true", "WISHENKA_TEST_WORKERS": "4"})
+    assert (workers, warning) == (4, None)
+
+
 def test_pick_fast_basetemp_rejects_unusable_directories(tmp_path: Path) -> None:
     support = _support()
     assert support.pick_fast_basetemp(candidate=tmp_path / "missing") is None, "missing dir"

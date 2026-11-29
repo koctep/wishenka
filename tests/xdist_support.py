@@ -32,6 +32,8 @@ ENV_DISK_TMPDIR = "WISHENKA_TEST_DISK_TMPDIR"
 ENV_WORKERS = "WISHENKA_TEST_WORKERS"
 ENV_DISK_VALUE = "disk"
 
+RUNNER_WORKER_CAP = 2
+
 SLOW_STORAGE_WARNING = (
     "slow test storage: running with one worker; expected about 16 minutes; "
     f"set {ENV_FAST_TMPDIR} to a fast directory (for example /dev/shm)"
@@ -171,6 +173,16 @@ def plan_storage(environ: Mapping[str, str]) -> StoragePlan:
     return StoragePlan(None, None, fast)
 
 
+def runner_worker_cap(environ: Mapping[str, str]) -> int | None:
+    """Cap for a hosted runner, or ``None`` on a developer machine.
+
+    GitLab sets ``GITLAB_CI=true``. GitHub Actions sets ``GITHUB_ACTIONS=true``.
+    """
+    if environ.get("GITLAB_CI") == "true" or environ.get("GITHUB_ACTIONS") == "true":
+        return RUNNER_WORKER_CAP
+    return None
+
+
 def plan_workers(environ: Mapping[str, str]) -> tuple[int, str | None]:
     """Worker count for ``-n auto`` plus an optional warning for the terminal."""
     override = environ.get(ENV_WORKERS, "")
@@ -178,6 +190,9 @@ def plan_workers(environ: Mapping[str, str]) -> tuple[int, str | None]:
         return int(override), None
     storage = plan_storage(environ)
     workers = choose_workers(cpu_count(), available_memory_mb(), storage.fast)
+    cap = runner_worker_cap(environ)
+    if cap is not None:
+        workers = min(workers, cap)
     return workers, None if storage.fast else SLOW_STORAGE_WARNING
 
 
