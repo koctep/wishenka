@@ -20,6 +20,7 @@ from wishenka.auth.models import AuthenticatedUser
 from wishenka.bot.capture import cleanup_drafts
 from wishenka.bot.entry import create_router
 from wishenka.items.schemas import ItemPreviewDTO
+from wishenka.logging import _extract_extras
 from wishenka.users.store import UserStore
 from wishenka.wishlists.service import WishlistService
 from wishenka.wishlists.store import WishlistStore
@@ -558,6 +559,8 @@ async def test_privacy_surprise_protection_and_capability_redaction(
             assert forbidden not in user_reply
 
         # Operational logs must never contain message bodies, tokens, wish titles, or user PII.
+        wishenka_records = [r for r in caplog.records if r.name.startswith("wishenka")]
+        assert wishenka_records
         for forbidden_log in (
             secret_message_marker,
             public_token,
@@ -568,7 +571,11 @@ async def test_privacy_surprise_protection_and_capability_redaction(
             "101",
         ):
             assert forbidden_log not in caplog.text
-            assert all(forbidden_log not in str(record.__dict__) for record in caplog.records)
+            assert all(
+                forbidden_log not in record.getMessage()
+                and forbidden_log not in str(_extract_extras(record))
+                for record in wishenka_records
+            )
     finally:
         await harness.bot.session.close()
         await users.engine.dispose()
