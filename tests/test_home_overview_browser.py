@@ -691,9 +691,12 @@ def test_home_overview_favorites_remove_and_open_wishlist_browser(
 
     scroll_to(page, ".wishlist-section--favorites .wishlist-card-remove")
     page.click(".wishlist-section--favorites .wishlist-card-remove")
+    removed_status = json.dumps(t("miniapp.home.removed_from_favorites", "en"))
     page.wait_for(
         "favorite removed",
-        "document.querySelectorAll('.wishlist-section--favorites .wishlist-card').length === 1",
+        "document.querySelectorAll('.wishlist-section--favorites .wishlist-card').length === 1 "
+        "&& document.querySelector('#app > a.reservations-card') !== null "
+        f"&& document.getElementById('status')?.innerText === {removed_status}",
     )
     remaining_title = page.evaluate(
         "document.querySelector('.wishlist-section--favorites .wishlist-card-title')"
