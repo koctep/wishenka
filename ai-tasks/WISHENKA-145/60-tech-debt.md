@@ -37,5 +37,5 @@ Timeout markers check (`do-testing` / `td-60-tech-debt`):
 Pre-existing test failures: none found, so no `NON-BLOCKER — pre-existing` entries.
 There are no `Blocker`, `High`, or `Medium` items.
 
-1. **Low (`NON-BLOCKER`, `status: unticketed`):** In `tests/conftest.py` (`_open_page`), forward `accept_language` via `Network.setExtraHTTPHeaders` even when `auth_mode == "cookie"`, and read the session cookie name from `Settings().session_cookie_name` instead of hardcoding `"session_id"`.
-2. **Low (`NON-BLOCKER`, `status: unticketed`):** In `tests/test_browser_prerequisites.py` (`test_browser_cdp_urls_match_base_template`), widen the `<script>` attribute regex to `r'<script\b[^>]*\bsrc="(https://[^"]+)"'` (or parse with `html.parser`) so attributes before `src` (such as `defer`) do not break the URL guard.
+1. **Low (`NON-BLOCKER`):** In `tests/conftest.py` (`_open_page`), forward `accept_language` via `Network.setExtraHTTPHeaders` even when `auth_mode == "cookie"`, and read the session cookie name from `Settings().session_cookie_name` instead of hardcoding `"session_id"`. Jira: [WISHENKA-359](https://pypost.atlassian.net/browse/WISHENKA-359)
+2. **Low (`NON-BLOCKER`):** In `tests/test_browser_prerequisites.py` (`test_browser_cdp_urls_match_base_template`), widen the `<script>` attribute regex to `r'<script\b[^>]*\bsrc="(https://[^"]+)"'` (or parse with `html.parser`) so attributes before `src` (such as `defer`) do not break the URL guard. Jira: [WISHENKA-360](https://pypost.atlassian.net/browse/WISHENKA-360)
