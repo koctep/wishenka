@@ -442,7 +442,7 @@ async def preview_item_input(
     request: Request,
     user: User,
     locale: LocaleDep,
-    repo: WishlistRepo,
+    repo: WishlistReadRepo,
     raw_input: Annotated[str, Form()] = "",
 ) -> Response:
     """Classify universal input and render live URL preview card or empty response."""

@@ -5,6 +5,7 @@ import logging
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -91,6 +92,36 @@ def test_public_preview_is_reused_in_actual_ui(
         response = client.post(endpoint, data={"raw_input": "https://shop.example.com/product"})
         assert response.status_code == 200
         assert "Product" in response.text
+    assert len(recording_origin) == 1
+
+
+def test_preview_preserves_access_checks_and_never_creates_items(
+    preview_app: tuple[TestClient, str],
+    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+) -> None:
+    """Denied previews do not fetch, and a successful preview does not create an item."""
+    client, endpoint = preview_app
+    app = cast(FastAPI, client.app)
+    service = app.state.domain_service
+    owner = AuthenticatedUser(telegram_id=101, first_name="Alice", auth_method="session_token")
+    wishlist_id = int(endpoint.split("/")[3])
+    url = "https://shop.example.com/product"
+    guest_token = SessionTokenService("preview-resource-test-secret").create_token(102, "Bob")
+
+    missing = client.post("/web/wishlists/999999/items/preview", data={"raw_input": url})
+    denied = client.post(
+        endpoint, data={"raw_input": url}, headers={"Authorization": f"Bearer {guest_token}"}
+    )
+    assert (missing.status_code, denied.status_code) == (404, 404)
+    assert not recording_origin
+
+    assert client.post(endpoint, data={"raw_input": url}).status_code == 200
+    assert len(recording_origin) == 1
+    assert asyncio.run(service.list_wish_items(wishlist_id=wishlist_id, actor=owner)) == []
+
+    asyncio.run(service.archive_wishlist(wishlist_id=wishlist_id, actor=owner))
+    archived = client.post(endpoint, data={"raw_input": "https://shop.example.com/other"})
+    assert archived.status_code == 409
     assert len(recording_origin) == 1
 
 
@@ -385,23 +416,37 @@ def test_concurrent_responses_do_not_share_cookies(
     recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An origin cookie is never sent on a later request to the same host."""
+    """Concurrent origin requests rendezvous without sharing their cookies."""
     client, endpoint = preview_app
     respond = httpx.AsyncHTTPTransport.handle_async_request
+    both_arrived = asyncio.Event()
+    arrivals: list[str] = []
+    arrivals_at_release: list[int] = []
 
     async def send(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        arrivals.append(request.url.path)
+        if len(arrivals) == 2:
+            both_arrived.set()
+        # Record a missed rendezvous separately because preview fallback catches errors.
+        with suppress(TimeoutError):
+            await asyncio.wait_for(both_arrived.wait(), timeout=2)
+        arrivals_at_release.append(len(arrivals))
         return await respond(transport, request)
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
 
-    def submit(path: str) -> int:
-        return int(
-            client.post(endpoint, data={"raw_input": f"https://shop.example.com{path}"}).status_code
+    def submit(path: str) -> httpx.Response:
+        return cast(
+            httpx.Response,
+            client.post(endpoint, data={"raw_input": f"https://shop.example.com{path}"}),
         )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(submit, ("/private", "/other")))
-    assert results == [200, 200]
+        futures = [pool.submit(submit, path) for path in ("/private", "/other")]
+        results = [future.result(timeout=15) for future in futures]
+    assert set(arrivals) == {"/private", "/other"}
+    assert arrivals_at_release == [2, 2], "both origin requests must overlap before release"
+    assert all(result.status_code == 200 and "Product" in result.text for result in results)
     assert len(recording_origin) == 2
     assert all("cookie" not in request.headers for _, request in recording_origin)
 

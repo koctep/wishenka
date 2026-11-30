@@ -498,6 +498,19 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
 
 #### Pooled requests and preview cache
 
+The UI endpoint `POST /web/wishlists/{wishlist_id}/items/preview` uses `WishlistReadRepo`
+to load the wishlist and check membership and active status before fetching metadata. Missing,
+deleted, or inaccessible lists return 404; archived lists return 409. Rejected requests do not
+fetch metadata, and a successful preview does not create an item. Plain text still returns an
+empty preview, while fetch failures retain the existing fallback behavior.
+
+The request-scoped repository uses a deferred, query-only read transaction rather than
+`BEGIN IMMEDIATE`, so a slow metadata fetch does not hold SQLite's writer reservation or
+serialize concurrent previews on that reservation. The read transaction remains open through
+the fetch and response handling, then is rolled back and its connection reset by the dependency.
+In WAL mode a long-lived read snapshot can delay checkpoints; investigate checkpoint pressure
+and fetch latency if the WAL grows during slow previews. This behavior adds no configuration.
+
 The FastAPI lifespan owns one safe direct route (`safe_direct_route(limits=limits, settings=settings)`)
 and one `ItemPreviewService` with a `PreviewCache` per application instance. It closes the owned
 transport and clears the cache on shutdown and startup failure. Independent application instances
@@ -536,7 +549,14 @@ httpcore upgrades before deployment. Replacing that connection-layer hook is tra
 
 `tests/test_preview_resource_reuse.py` covers cache eligibility and expiry, isolation, lifecycle,
 redirect validation, and connection reuse with a local HTTP server. Run it through the repository
-test workflow when changing preview transport or cache behavior.
+test workflow when changing preview transport or cache behavior. Its concurrent cookie test uses
+two distinct uncached origin requests and a bounded rendezvous: both must arrive before either is
+released, and neither outgoing request may contain a cookie. If the rendezvous fails, check that
+the preview route still uses `WishlistReadRepo` and that the test host is not overloaded.
+
+```bash
+make test PYTEST_JOBS=0 PYTEST_ARGS='tests/test_preview_resource_reuse.py'
+```
 
 `tests/test_ssrf_and_response_limits.py` also exercises IPv6 policy decisions for 6to4, Teredo,
 scoped addresses, and equivalent compressed and expanded forms. Offline redirect cases use
