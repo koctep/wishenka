@@ -1125,15 +1125,18 @@ WISHENKA_TEST_TMPDIR to a fast directory (for example /dev/shm)`. Прогон �
   Найдите зависший тест по последним строкам, воспроизведите последовательно:
   `make test-serial PYTEST_ARGS="--timeout=120 <id теста>"`; pytest-timeout напечатает стеки.
   Через 120 с после конца сессии `faulthandler` печатает стеки потоков (зависание в завершении).
-- **Строка «test files kept for diagnosis: ...».** После прогона с кодом выхода не 0 каталоги
-  `/dev/shm/wishenka-pytest-<uid>-<pid>` и `...-tmp` остаются для разбора (в `tmp_path` упавших
-  браузерных тестов лежат `diagnostics-N.txt` и `failure-N.png`). Следующий запуск удаляет каталоги
-  завершённых процессов того же пользователя. Вручную: `rm -rf /dev/shm/wishenka-pytest-*` и
-  `rm -rf /tmp/wk-*` (каталоги профилей и заглушек на диске; следующий запуск тоже чистит
+- **Строка «test files kept for diagnosis: ...».** После прогона с кодом выхода, не входящим в
+  `_NON_FAILURE_EXIT_STATUSES` в `tests/conftest.py` (`0` / `OK` и `5` / `NO_TESTS_COLLECTED`),
+  каталоги `/dev/shm/wishenka-pytest-<uid>-<pid>` и `...-tmp` остаются для разбора (в `tmp_path`
+  упавших браузерных тестов лежат `diagnostics-N.txt` и `failure-N.png`). Следующий запуск удаляет
+  каталоги завершённых процессов того же пользователя. Вручную: `rm -rf /dev/shm/wishenka-pytest-*`
+  и `rm -rf /tmp/wk-*` (каталоги профилей и заглушек на диске; следующий запуск тоже чистит
   `wk-<kind>-<pid>-*` мёртвых процессов, но каталог с суффиксом `wk-contract-` не чистится).
-- **Ложное сообщение «kept», код 5.** Если ни один тест не выбран (`-k` без совпадений, опечатка в
-  id), код выхода 5, и сообщение печатается, а каталог остаётся: в нём нет данных, следующий запуск
-  его удалит (D-6).
+- **Код выхода 5 (`NO_TESTS_COLLECTED`, WISHENKA-169).** Если ни один тест не выбран (`-k` без
+  совпадений, опечатка в id), код выхода 5 считается неаварийным (`_NON_FAILURE_EXIT_STATUSES`
+  в `tests/conftest.py`): `pytest_unconfigure` удаляет каталоги прогона, а
+  `pytest_terminal_summary` не печатает сообщение `test files kept for diagnosis: ...`
+  (проверяется в `tests/test_conftest_run_cleanup.py`).
 - **Остался Chromium.** Проверьте `pgrep -af chromium`. Без `setpriv` убитый `SIGKILL` прогон мог
   оставить браузер: `pkill -f chromium`; профили лежат в `wk-chromium-*` на диске.
 - **OOM или убитые воркеры.** Уменьшите число воркеров (`PYTEST_JOBS`, `WISHENKA_TEST_WORKERS`).

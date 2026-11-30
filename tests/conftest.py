@@ -60,6 +60,9 @@ class BrowserServer:
 
 _RUN_DIRS: pytest.StashKey[list[Path]] = pytest.StashKey()
 _EXIT_STATUS: pytest.StashKey[int] = pytest.StashKey()
+_NON_FAILURE_EXIT_STATUSES: frozenset[int] = frozenset(
+    {int(pytest.ExitCode.OK), int(pytest.ExitCode.NO_TESTS_COLLECTED)}
+)
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -101,12 +104,15 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
-    """Controller only: remove the fast directories after a green run, keep them on failure."""
+    """Controller only: remove fast directories after a non-failing run, keep on failure."""
     faulthandler.cancel_dump_traceback_later()
     directories = config.stash.get(_RUN_DIRS, [])
     if not directories:
         return
-    if config.stash.get(_EXIT_STATUS, 1) == 0:
+    if (
+        config.stash.get(_EXIT_STATUS, int(pytest.ExitCode.TESTS_FAILED))
+        in _NON_FAILURE_EXIT_STATUSES
+    ):
         for directory in directories:
             shutil.rmtree(directory, ignore_errors=True)
 
@@ -114,7 +120,7 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: pytest.Config) -> None:
     """Controller only: after a failed run say where the test files were kept (in report order)."""
     directories = config.stash.get(_RUN_DIRS, [])
-    if directories and exitstatus != 0:
+    if directories and int(exitstatus) not in _NON_FAILURE_EXIT_STATUSES:
         terminalreporter.write_line(
             f"test files kept for diagnosis: {directories[0]} "
             "(the next run removes it once this process is gone)"
