@@ -127,6 +127,9 @@ class Settings(BaseSettings):
     ssrf_max_response_bytes: int = Field(default=DEFAULT_SSRF_MAX_RESPONSE_BYTES, ge=1)
     ssrf_allowed_schemes: Annotated[tuple[str, ...], NoDecode] = DEFAULT_SSRF_ALLOWED_SCHEMES
     ssrf_forbidden_cidrs: Annotated[tuple[str, ...], NoDecode] = DEFAULT_SSRF_FORBIDDEN_CIDRS
+    marketplace_rules_path: str | None = None
+    marketplace_rules_hot_reload_enabled: bool = True
+    marketplace_rules_reload_interval_seconds: float = Field(default=5.0, gt=0)
 
     model_config = SettingsConfigDict(
         env_prefix="WISHENKA_",

@@ -147,36 +147,44 @@ Responsible for pure string classification and URL normalization without perform
 - Regex pattern [`DOMAIN_URL_REGEX`](file:///home/src/wishenka/items/classifier.py#L18-L21) matches popular e-commerce TLDs (`.ru`, `.com`, `.org`, `.net`, `.by`, `.kz`, `.io`, `.me`, `.app`, `.store`, `.shop`, `.market`, `.su`) and prepends `https://`.
 - Strips matched URL substrings and consolidates surrounding whitespace into `residual_text`.
 
-### 2. Marketplace Rule Registry & URL Normalization (`wishenka.items.marketplaces`)
+### 2. Marketplace Rule Registry, External Config & URL Normalization (`wishenka.items.marketplaces`, `wishenka.items.rules_config`)
 
-Located in [`wishenka/items/marketplaces.py`](file:///home/src/wishenka/items/marketplaces.py).
+Located in [`wishenka/items/marketplaces.py`](file:///home/src/wishenka/items/marketplaces.py) and [`wishenka/items/rules_config.py`](file:///home/src/wishenka/items/rules_config.py).
 
-Handles marketplace-specific store identification, URL cleaning, and affiliate tracking parameter removal:
+Handles marketplace-specific store identification, URL cleaning, affiliate tracking parameter removal, and external YAML/JSON rules configuration with hot-reloading:
 
-- **Tracking Parameter Sanitization ([`clean_url`](file:///home/src/wishenka/items/marketplaces.py#L29-L80))**:
-  - Parses query string parameters preserving non-tracking keys.
-  - Strips prefixes starting with `utm_` (e.g. `utm_source`, `utm_medium`, `utm_campaign`).
-  - Strips share parameters such as `from=share*` or any `from` query value containing `share`.
-  - Strips common affiliate and ad click identifiers: `targeturl`, `clid`, `src`, `promo`, `track`, `_ref`, `ref`, `fbclid`, `gclid`, `yclid`, `dclid`, `sub_id`, `_bqv_`.
-  - Preserves essential e-commerce routing keys (e.g. product IDs, SKU parameters, variant queries).
+- **Tracking Parameter Sanitization ([`clean_url`](file:///home/src/wishenka/items/marketplaces.py#L33-L77))**:
+  - Reads the active [`MarketplaceRulesSnapshot`](file:///home/src/wishenka/items/rules_config.py#L180-L188) lock-free from [`MarketplaceRulesManager`](file:///home/src/wishenka/items/rules_config.py#L212-L375) and filters query string parameters via `_is_tracking_param` while preserving non-tracking keys (e.g. product IDs, SKU parameters, variant queries).
+  - By default (`DEFAULT_TRACKING_PREFIXES`, `DEFAULT_TRACKING_KEYS`, `DEFAULT_TRACKING_VALUE_RULES`):
+    - Strips prefixes starting with `utm_` (e.g. `utm_source`, `utm_medium`, `utm_campaign`).
+    - Strips share parameters matching `key="from"`, `match="contains"`, `values=("share",)` (e.g. `from=share_android`).
+    - Strips 13 common affiliate and ad click identifiers: `targeturl`, `clid`, `src`, `promo`, `track`, `_ref`, `ref`, `fbclid`, `gclid`, `yclid`, `dclid`, `sub_id`, `_bqv_`.
   - Emits structured log event `marketplace_url_cleaned` recording removed parameter names without exposing sensitive query values.
-- **Protocol [`MarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L83-L97)**:
-  - Runtime checkable protocol specifying:
-    - `domains: tuple[str, ...]`: List of domain names and regional aliases.
-    - `store_name: str`: Canonical human-readable brand name.
-    - `store_icon_url: str | None`: Optional URL to storefront branding asset.
-    - `matches(domain: str) -> bool`: Domain matching predicate (supports subdomains and domain aliases).
-    - `clean_url(url: str) -> str`: Normalization hook for canonicalizing product URLs.
-- **Base Class [`BaseMarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L99-L120)**:
-  - Reusable implementation matching domain aliases (e.g. stripping `www.`, matching exact domain or ending with `.<domain>`).
-- **Standard Marketplace Rules**:
-  - [`OzonRule`](file:///home/src/wishenka/items/marketplaces.py#L122-L128): Domains `("ozon.ru", "ozon.by", "ozon.kz")`, store name `"Ozon"`.
-  - [`WildberriesRule`](file:///home/src/wishenka/items/marketplaces.py#L130-L136): Domains `("wildberries.ru", "wb.ru")`, store name `"Wildberries"`.
-  - [`YandexMarketRule`](file:///home/src/wishenka/items/marketplaces.py#L138-L144): Domains `("market.yandex.ru", "yandex.ru")`, store name `"Яндекс Маркет"`.
-  - [`AvitoRule`](file:///home/src/wishenka/items/marketplaces.py#L146-L152): Domains `("avito.ru", "m.avito.ru", "avito.st")`, store name `"Авито"`.
-  - [`MegamarketRule`](file:///home/src/wishenka/items/marketplaces.py#L154-L160): Domains `("megamarket.ru", "sbermegamarket.ru")`, store name `"Мегамаркет"`.
-- **Registry [`MarketplaceRegistry`](file:///home/src/wishenka/items/marketplaces.py#L162-L216)**:
-  - Central rule catalog offering `register(rule)`, `get_rule(url_or_domain)`, `clean_url(url)`, and `derive_store_name(url_or_domain)`.
+- **Protocol [`MarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L80-L93)** & **Base Class [`BaseMarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L96-L116)**:
+  - Runtime-checkable protocol specifying `domains: tuple[str, ...]`, `store_name: str`, `store_icon_url: str | None`, `matches(domain: str) -> bool`, and `clean_url(url: str) -> str`.
+  - `BaseMarketplaceRule` strips `www.` and matches exact domains or subdomains (`domain.endswith("." + d)`).
+- **Configured & Standard Marketplace Rules**:
+  - [`ConfiguredMarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L119-L140): `BaseMarketplaceRule` subclass constructed from external config entries via `ConfiguredMarketplaceRule.from_config(config)`.
+  - Built-in default rule classes (preserved for backward compatibility and default snapshot):
+    - [`OzonRule`](file:///home/src/wishenka/items/marketplaces.py#L143-L148): `("ozon.ru", "ozon.by", "ozon.kz")`, `"Ozon"`.
+    - [`WildberriesRule`](file:///home/src/wishenka/items/marketplaces.py#L151-L156): `("wildberries.ru", "wb.ru")`, `"Wildberries"`.
+    - [`YandexMarketRule`](file:///home/src/wishenka/items/marketplaces.py#L159-L164): `("market.yandex.ru", "yandex.ru")`, `"Яндекс Маркет"`.
+    - [`AvitoRule`](file:///home/src/wishenka/items/marketplaces.py#L167-L172): `("avito.ru", "m.avito.ru", "avito.st")`, `"Авито"`.
+    - [`MegamarketRule`](file:///home/src/wishenka/items/marketplaces.py#L175-L180): `("megamarket.ru", "sbermegamarket.ru")`, `"Мегамаркет"`.
+- **External Rules Schema & Hot-Reload Manager ([`wishenka/items/rules_config.py`](file:///home/src/wishenka/items/rules_config.py))**:
+  - **Pydantic v2 Schemas** (`ConfigDict(frozen=True, extra="forbid")`):
+    - [`MarketplaceRulesFileConfig`](file:///home/src/wishenka/items/rules_config.py#L168-L177): `version: Literal[1] = 1`, `tracking: TrackingConfig`, `marketplaces: tuple[MarketplaceRuleConfig, ...]` (defaults to `DEFAULT_MARKETPLACE_CONFIGS`).
+    - [`TrackingConfig`](file:///home/src/wishenka/items/rules_config.py#L98-L117): `prefixes` (default `DEFAULT_TRACKING_PREFIXES`), `keys` (default `DEFAULT_TRACKING_KEYS`), `value_rules: tuple[TrackingValueRuleConfig, ...]` (default `DEFAULT_TRACKING_VALUE_RULES`).
+    - [`TrackingValueRuleConfig`](file:///home/src/wishenka/items/rules_config.py#L55-L90): `key: str`, `match: Literal["exact", "prefix", "contains"] = "contains"`, `values: tuple[str, ...]`.
+    - [`MarketplaceRuleConfig`](file:///home/src/wishenka/items/rules_config.py#L120-L156): `name: str`, `domains: tuple[str, ...]`, `icon_url: str | None = None`.
+    - Normalization & validation: tokens are trimmed, lowercased, and deduplicated; empty tokens or whitespace are rejected; `www.` is stripped from `domains`.
+  - **Loader [`load_rules_config_from_file`](file:///home/src/wishenka/items/rules_config.py#L191-L200)**: Parses `.json` via `json.loads` and other extensions (`.yaml`, `.yml`) via `yaml.safe_load`, rejecting empty or non-mapping roots before `MarketplaceRulesFileConfig.model_validate`.
+  - **Manager [`MarketplaceRulesManager`](file:///home/src/wishenka/items/rules_config.py#L212-L375)**:
+    - Maintains an immutable [`MarketplaceRulesSnapshot`](file:///home/src/wishenka/items/rules_config.py#L180-L188) (`tracking_prefixes`, `tracking_keys: frozenset[str]`, `tracking_value_rules`, `rules`, `source`) for lock-free reader access (`get_snapshot()`), while serializing writes under `threading.Lock`.
+    - `configure(path)` loads initial rules (or resets to defaults when `path` is `None`/blank). `reload_if_changed()` compares `(st_mtime_ns, st_size, st_ino)` via `os.stat` (skipping unchanged files and repeated failed stat signatures), and `reload()` forces a reload.
+    - Fault tolerance: on `OSError`, `yaml.YAMLError`, `json.JSONDecodeError`, `ValueError`, or `ValidationError`, preserves the last valid `MarketplaceRulesSnapshot` (or built-in defaults on initial load failure) and logs `marketplace_rules_load_failed` / `marketplace_rules_reload_failed`.
+- **Registry [`MarketplaceRegistry`](file:///home/src/wishenka/items/marketplaces.py#L205-L276)**:
+  - Facade over `_default_manager` providing `get_manager()`, `configure(path)`, `reload()`, `reload_if_changed()`, `reset_to_defaults()`, `register(rule)` (appends in-process extra rules preserved across snapshot reloads), `get_rule(url_or_domain)`, `clean_url(url)`, and `derive_store_name(url_or_domain)`.
   - Logs `marketplace_rule_matched` (at `DEBUG`) upon successful rule dispatch.
 
 ### 3. SSRF Protection Suite (`wishenka.items.ssrf`)
@@ -351,7 +359,7 @@ Parses HTML documents using `BeautifulSoup4` with a multi-level fallback cascade
     legacy whole-unit helper and truncates the fraction. The preview uses the decimal helper.
   - `extract_currency` recognizes supported codes and inline labels; `normalize_currency`
     resolves the currency or falls back to `RUB`. See the pricing notes below.
-  - [`derive_store_name`](file:///home/src/wishenka/items/parser.py#L362-L390): Resolves store name via priority: OpenGraph `og:site_name` $\rightarrow$ brand $\rightarrow$ `KNOWN_STORES` domain map $\rightarrow$ [`MarketplaceRegistry.derive_store_name`](file:///home/src/wishenka/items/marketplaces.py#L210) $\rightarrow$ clean domain.
+  - [`derive_store_name`](file:///home/src/wishenka/items/parser.py#L362-L390): Resolves store name via priority: OpenGraph `og:site_name` $\rightarrow$ brand $\rightarrow$ [`MarketplaceRegistry.derive_store_name`](file:///home/src/wishenka/items/marketplaces.py#L271) (configured/registered rules take precedence over static fallbacks) $\rightarrow$ `KNOWN_STORES` domain map $\rightarrow$ clean domain.
 
 #### International prices and currency
 
@@ -1069,6 +1077,11 @@ assert store == "Wildberries"
 rule = MarketplaceRegistry.get_rule("market.yandex.ru")
 assert rule is not None
 assert rule.store_name == "Яндекс Маркет"
+
+# Loading external YAML/JSON rules and hot-reloading on file changes
+MarketplaceRegistry.configure("config/marketplace_rules.yaml")
+MarketplaceRegistry.reload_if_changed()
+MarketplaceRegistry.reset_to_defaults()
 ```
 
 ### 3. Generating Link Previews with SSRF & Anti-Bot Fallback
@@ -1541,8 +1554,11 @@ Configurable SSRF defaults and validation live in [`wishenka/config.py`](file://
 | `DEFAULT_HEADERS` | iOS Safari Mobile UA, Ru/En Accept | Standard headers maximizing storefront compatibility. |
 | Preview cache | 256 entries, 300 seconds maximum TTL | Per application instance; LRU eviction, origin freshness, and active `SSRFPolicy` hit revalidation apply. |
 | Preview connection pool | 20 connections, 10 keep-alive, 5 seconds idle expiry | Lifespan-owned outbound transport; per application instance. |
-| `TRACKING_QUERY_PREFIXES` | `("utm_",)` | Prefixes stripped from URL queries. |
-| `TRACKING_QUERY_KEYS` | Set of 14 ad click / affiliate keys | Query keys stripped (`clid`, `targeturl`, `src`, `promo`, `track`, `ref`, `fbclid`, `gclid`, `yclid`, etc.). |
+| `TRACKING_QUERY_PREFIXES` | `("utm_",)` | Default prefixes stripped from URL queries (`DEFAULT_TRACKING_PREFIXES`). |
+| `TRACKING_QUERY_KEYS` | Set of 13 ad click / affiliate keys | Default query keys stripped (`DEFAULT_TRACKING_KEYS`: `targeturl`, `clid`, `src`, `promo`, `track`, `_ref`, `ref`, `fbclid`, `gclid`, `yclid`, `dclid`, `sub_id`, `_bqv_`). |
+| `marketplace_rules_path` / `WISHENKA_MARKETPLACE_RULES_PATH` | `None` | Optional path to external YAML or JSON marketplace & tracking rules file. When `None`, built-in defaults are used. |
+| `marketplace_rules_hot_reload_enabled` / `WISHENKA_MARKETPLACE_RULES_HOT_RELOAD_ENABLED` | `True` | Enables background stat-polling hot-reload in FastAPI `lifespan` when `marketplace_rules_path` is set. |
+| `marketplace_rules_reload_interval_seconds` / `WISHENKA_MARKETPLACE_RULES_RELOAD_INTERVAL_SECONDS` | `5.0` | Polling interval in seconds (`float > 0`) for [`watch_marketplace_rules`](file:///home/src/wishenka/web/app.py#L133-L155). |
 | `CHALLENGE_SIGNATURES` | List of 23 anti-bot / WAF markers | Substrings scanned case-insensitively in HTML responses (Cloudflare, Qrator, DDoS-Guard, Yandex SmartCaptcha, Avito IP firewall, Ozon/WB/Megamarket challenges). |
 | `WISHENKA_CASSETTE_MODE` | `"replay"` (default), `"record"`, `"refresh"` | Environment variable controlling `resolve_cassette_mode` when no explicit `mode` argument is supplied. |
 | `DEFAULT_CASSETTES_DIR` | `tests/cassettes/marketplaces` | Default directory containing versioned marketplace YAML cassettes. |
@@ -1572,6 +1588,38 @@ The following 20 subnets comprise [`DEFAULT_SSRF_FORBIDDEN_CIDRS`](file:///home/
 - `fc00::/7` (IPv6 Unique Local Address / ULA)
 - `fe80::/10` (IPv6 Link-Local Unicast)
 - `ff00::/8` (IPv6 Multicast)
+
+### External Marketplace Rules Configuration & Hot-Reload Lifecycle
+
+[`wishenka/config.py`](file:///home/src/wishenka/config.py#L130-L132) exposes three `Settings` fields (`env_prefix="WISHENKA_"`):
+
+- `marketplace_rules_path: str | None = None` (`WISHENKA_MARKETPLACE_RULES_PATH`)
+- `marketplace_rules_hot_reload_enabled: bool = True` (`WISHENKA_MARKETPLACE_RULES_HOT_RELOAD_ENABLED`)
+- `marketplace_rules_reload_interval_seconds: float = Field(default=5.0, gt=0)` (`WISHENKA_MARKETPLACE_RULES_RELOAD_INTERVAL_SECONDS`)
+
+In [`create_app`](file:///home/src/wishenka/web/app.py#L254-L305) (`lifespan`):
+
+1. On startup, calls `MarketplaceRegistry.configure(settings.marketplace_rules_path)`.
+2. If `settings.marketplace_rules_path` is set and `settings.marketplace_rules_hot_reload_enabled` is `True`, starts background task `app.state.marketplace_rules_task` (`name="marketplace_rules_reloader"`) running [`watch_marketplace_rules`](file:///home/src/wishenka/web/app.py#L133-L155), which sleeps for `interval_seconds` and calls `await asyncio.to_thread(MarketplaceRegistry.reload_if_changed)`.
+3. If `settings.marketplace_rules_path` is set and `marketplace_rules_hot_reload_enabled` is `False`, logs `marketplace_rules_watcher_disabled` (`reason="disabled_by_setting"`).
+4. On shutdown, cancels `app.state.marketplace_rules_task` via `_stop_task` (which logs `marketplace_rules_watcher_stopped` on `asyncio.CancelledError`) and calls `MarketplaceRegistry.reset_to_defaults()`.
+
+Example YAML configuration (`version: 1`):
+
+```yaml
+version: 1
+tracking:
+  prefixes: ["utm_"]
+  keys: ["clid", "fbclid", "gclid", "yclid", "ref"]
+  value_rules:
+    - key: "from"
+      match: "contains"  # "exact" | "prefix" | "contains"
+      values: ["share"]
+marketplaces:
+  - name: "Ozon"
+    domains: ["ozon.ru", "ozon.by", "ozon.kz"]
+    icon_url: null
+```
 
 ### Structured Audit and Operational Logging
 
@@ -1607,6 +1655,14 @@ All events are logged via structured extra dictionaries under logger names `"wis
 | :--- | :---: | :--- | :--- |
 | `marketplace_url_cleaned` | `INFO` | `url_domain`, `removed_params_count`, `removed_keys` | Stripped marketing tracking parameters from URL before fetch. |
 | `marketplace_rule_matched` | `DEBUG` | `store_name`, `url_domain` | Target URL matched a registered marketplace rule. |
+| `marketplace_rules_loaded` | `INFO` | `rules_path`, `marketplaces_count`, `tracking_prefixes_count`, `tracking_keys_count`, `tracking_value_rules_count` | Initial external marketplace & tracking rules file loaded into active snapshot. |
+| `marketplace_rules_reloaded` | `INFO` | `rules_path`, `marketplaces_count`, `tracking_prefixes_count`, `tracking_keys_count`, `tracking_value_rules_count` | External marketplace & tracking rules file hot-reloaded after `stat` change. |
+| `marketplace_rules_load_failed` | `ERROR` | `rules_path`, `error_type` | Initial load of external rules file failed; falls back to built-in defaults. |
+| `marketplace_rules_reload_failed` | `ERROR` | `rules_path`, `error_type` | Hot-reload or `stat()` failed; preserves last valid `MarketplaceRulesSnapshot`. |
+| `marketplace_rules_watcher_started` | `INFO` | `rules_path`, `interval_seconds` | Background hot-reload watcher task started in FastAPI `lifespan` (`wishenka.web`). |
+| `marketplace_rules_watcher_disabled` | `INFO` | `rules_path`, `reason` | `marketplace_rules_path` is set but `marketplace_rules_hot_reload_enabled=False` (`wishenka.web`). |
+| `marketplace_rules_watcher_stopped` | `INFO` | — | Background hot-reload watcher exited on cancellation (`wishenka.web`). |
+| `marketplace_rules_watcher_error` | `ERROR` | `error_type` | Unexpected exception in `watch_marketplace_rules` (`logger.exception`, `wishenka.web`). |
 | `jsonld_graph_traversal` | `DEBUG` | `graph_items_count` | Entering a `list` or `dict` JSON-LD `@graph` container during discovery (scalar item count only). |
 | `jsonld_parse_skipped` | `DEBUG` | — | Malformed or excessively nested JSON-LD was skipped. |
 | `jsonld_type_limit` | `DEBUG` | `visited_nodes` | Product `@type` inspection reached `depth > 128` or `20,000` visited nodes (also replayed on discovery-local memo hits). |
@@ -1750,8 +1806,13 @@ In accordance with security requirements:
 
 ### 5. Tracking Parameters and Affiliate Link Cleaning
 - **Symptom**: User pastes a link containing heavy tracking tokens (`utm_source`, `from=share_android`, `clid`), and the resulting item preview URL has those removed.
-- **Cause**: [`clean_url`](file:///home/src/wishenka/items/marketplaces.py#L29) automatically strips marketing parameters to prevent session bloat and tracker leakage.
-- **Resolution**: Intended behavior. If a specific e-commerce platform requires an atypical query parameter to display the product properly, register an updated [`MarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L83) in [`MarketplaceRegistry`](file:///home/src/wishenka/items/marketplaces.py#L162).
+- **Cause**: [`clean_url`](file:///home/src/wishenka/items/marketplaces.py#L33-L77) automatically strips marketing parameters to prevent session bloat and tracker leakage.
+- **Resolution**: Intended behavior. If a specific e-commerce platform requires an atypical query parameter to display the product properly, update the external rules file (`WISHENKA_MARKETPLACE_RULES_PATH`) or register an updated [`MarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L80) in [`MarketplaceRegistry`](file:///home/src/wishenka/items/marketplaces.py#L205).
+
+### 5a. External Marketplace Rules Load or Hot-Reload Failure
+- **Symptom**: Updated marketplace domains or tracking parameters from `WISHENKA_MARKETPLACE_RULES_PATH` do not take effect, and `marketplace_rules_load_failed`, `marketplace_rules_reload_failed`, or `marketplace_rules_watcher_error` appears in logs.
+- **Cause**: The configured file is missing, unreadable, empty, contains YAML/JSON syntax errors, or fails `MarketplaceRulesFileConfig` validation (for example, `extra="forbid"` unknown keys, blank tokens, or `version != 1`). On hot-reload failure, `MarketplaceRulesManager` preserves the last valid `MarketplaceRulesSnapshot` and records `_last_failed_stat` to avoid repeated error log spam until the file changes again.
+- **Resolution**: Inspect `rules_path` and `error_type` in the error log, fix the YAML/JSON file against `MarketplaceRulesFileConfig`, and save it (updating its `stat` signature) so the next `watch_marketplace_rules` poll or `MarketplaceRegistry.reload()` applies the corrected rules.
 
 ### 6. Unresolved Product Pricing (`price` is `None`)
 - **Symptom**: Product title and store name are extracted, but `price` is returned as `None`.

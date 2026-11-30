@@ -17,6 +17,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 
 from wishenka.config import Settings
 from wishenka.items.fetcher import PreviewTransportConfig, safe_direct_route
+from wishenka.items.marketplaces import MarketplaceRegistry
 from wishenka.items.preview_cache import PreviewCache
 from wishenka.items.service import ItemPreviewService
 from wishenka.logging import configure_logging
@@ -129,6 +130,40 @@ def _start_notice_worker(app: FastAPI, settings: Settings, injected: NoticeSende
     notice_logger.info("Notice worker started", extra={"event": "receipt_notice_worker_started"})
 
 
+async def watch_marketplace_rules(interval_seconds: float) -> None:
+    """Periodically poll the configured marketplace rules file for changes."""
+    try:
+        while True:
+            await asyncio.sleep(interval_seconds)
+            try:
+                await asyncio.to_thread(MarketplaceRegistry.reload_if_changed)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception(
+                    "Unexpected error in marketplace rules watcher",
+                    extra={
+                        "event": "marketplace_rules_watcher_error",
+                        "error_type": type(exc).__name__,
+                    },
+                )
+    except asyncio.CancelledError:
+        logger.info(
+            "Marketplace rules watcher stopped",
+            extra={"event": "marketplace_rules_watcher_stopped"},
+        )
+        raise
+
+
+async def _stop_task(task: asyncio.Task[None] | None) -> None:
+    """Cancel an asyncio background task and suppress CancelledError."""
+    if task is None:
+        return
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+
 async def _stop_notice_worker(app: FastAPI) -> None:
     """Cancel the notice worker task, close its sender and log the stop."""
     task: asyncio.Task[None] | None = app.state.notice_task
@@ -216,6 +251,30 @@ def create_app(
 
             _start_notice_worker(app, settings, notice_sender)
 
+            MarketplaceRegistry.configure(settings.marketplace_rules_path)
+            if settings.marketplace_rules_path and settings.marketplace_rules_hot_reload_enabled:
+                app.state.marketplace_rules_task = asyncio.create_task(
+                    watch_marketplace_rules(settings.marketplace_rules_reload_interval_seconds),
+                    name="marketplace_rules_reloader",
+                )
+                logger.info(
+                    "Marketplace rules watcher started",
+                    extra={
+                        "event": "marketplace_rules_watcher_started",
+                        "rules_path": settings.marketplace_rules_path,
+                        "interval_seconds": settings.marketplace_rules_reload_interval_seconds,
+                    },
+                )
+            elif settings.marketplace_rules_path:
+                logger.info(
+                    "Marketplace rules watcher is disabled",
+                    extra={
+                        "event": "marketplace_rules_watcher_disabled",
+                        "rules_path": settings.marketplace_rules_path,
+                        "reason": "disabled_by_setting",
+                    },
+                )
+
             logger.info(
                 "Wishenka web application starting up",
                 extra={
@@ -233,15 +292,17 @@ def create_app(
             running_task: asyncio.Task[None] | None = getattr(
                 app.state, "background_cleanup_task", None
             ) or getattr(app.state, "cleanup_task", None)
+            rules_task: asyncio.Task[None] | None = getattr(
+                app.state, "marketplace_rules_task", None
+            )
             try:
                 try:
-                    if running_task is not None:
-                        running_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await running_task
+                    await _stop_task(running_task)
+                    await _stop_task(rules_task)
                 finally:
                     await _stop_notice_worker(app)
             finally:
+                MarketplaceRegistry.reset_to_defaults()
                 if cache is not None:
                     cache.clear()
                 app.state.item_preview_service = None
@@ -265,6 +326,7 @@ def create_app(
     )
     app.state.background_cleanup_task = None
     app.state.cleanup_task = None
+    app.state.marketplace_rules_task = None
     app.state.notice_store = NoticeStore(app.state.wishlist_store, settings)
     app.state.notice_task = None
     app.state.notice_sender = None

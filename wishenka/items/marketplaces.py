@@ -1,29 +1,33 @@
 """Marketplace registry and normalization rules for major e-commerce platforms."""
 
 import logging
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from wishenka.items.parser import extract_domain
+from wishenka.items.rules_config import (
+    DEFAULT_TRACKING_KEYS,
+    DEFAULT_TRACKING_PREFIXES,
+    DEFAULT_TRACKING_VALUE_RULES,
+    MarketplaceRuleConfig,
+    MarketplaceRulesManager,
+    MarketplaceRulesSnapshot,
+)
 
 logger = logging.getLogger("wishenka.items")
 
-TRACKING_QUERY_PREFIXES = ("utm_",)
-TRACKING_QUERY_KEYS = {
-    "targeturl",
-    "clid",
-    "src",
-    "promo",
-    "track",
-    "_ref",
-    "ref",
-    "fbclid",
-    "gclid",
-    "yclid",
-    "dclid",
-    "sub_id",
-    "_bqv_",
-}
+TRACKING_QUERY_PREFIXES = DEFAULT_TRACKING_PREFIXES
+TRACKING_QUERY_KEYS = set(DEFAULT_TRACKING_KEYS)
+
+
+def _is_tracking_param(key_lower: str, val_lower: str, snapshot: MarketplaceRulesSnapshot) -> bool:
+    """Return True if a query parameter matches any active tracking rule."""
+    if any(key_lower.startswith(prefix) for prefix in snapshot.tracking_prefixes):
+        return True
+    if any(rule.matches(key_lower, val_lower) for rule in snapshot.tracking_value_rules):
+        return True
+    return key_lower in snapshot.tracking_keys
 
 
 def clean_url(url: str) -> str:
@@ -43,18 +47,11 @@ def clean_url(url: str) -> str:
     if not query_tuples:
         return stripped
 
+    snapshot = _default_manager.get_snapshot()
     cleaned_tuples: list[tuple[str, str]] = []
     removed_keys: list[str] = []
     for key, val in query_tuples:
-        key_lower = key.lower()
-        val_lower = val.lower()
-        if any(key_lower.startswith(prefix) for prefix in TRACKING_QUERY_PREFIXES):
-            removed_keys.append(key)
-            continue
-        if key_lower == "from" and (val_lower.startswith("share") or "share" in val_lower):
-            removed_keys.append(key)
-            continue
-        if key_lower in TRACKING_QUERY_KEYS:
+        if _is_tracking_param(key.lower(), val.lower(), snapshot):
             removed_keys.append(key)
             continue
         cleaned_tuples.append((key, val))
@@ -119,6 +116,30 @@ class BaseMarketplaceRule:
         return clean_url(url)
 
 
+class ConfiguredMarketplaceRule(BaseMarketplaceRule):
+    """Marketplace rule constructed from external configuration."""
+
+    def __init__(
+        self,
+        *,
+        store_name: str,
+        domains: tuple[str, ...],
+        store_icon_url: str | None = None,
+    ) -> None:
+        self.store_name = store_name
+        self.domains = domains
+        self.store_icon_url = store_icon_url
+
+    @classmethod
+    def from_config(cls, config: MarketplaceRuleConfig) -> "ConfiguredMarketplaceRule":
+        """Build a ConfiguredMarketplaceRule from a validated config entry."""
+        return cls(
+            store_name=config.name,
+            domains=config.domains,
+            store_icon_url=config.icon_url,
+        )
+
+
 class OzonRule(BaseMarketplaceRule):
     """Ozon marketplace normalization rule."""
 
@@ -159,21 +180,60 @@ class MegamarketRule(BaseMarketplaceRule):
     store_icon_url: str | None = None
 
 
+_DEFAULT_RULES: tuple[MarketplaceRule, ...] = (
+    OzonRule(),
+    WildberriesRule(),
+    YandexMarketRule(),
+    AvitoRule(),
+    MegamarketRule(),
+)
+
+_DEFAULT_SNAPSHOT = MarketplaceRulesSnapshot(
+    tracking_prefixes=DEFAULT_TRACKING_PREFIXES,
+    tracking_keys=frozenset(DEFAULT_TRACKING_KEYS),
+    tracking_value_rules=DEFAULT_TRACKING_VALUE_RULES,
+    rules=_DEFAULT_RULES,
+    source="default",
+)
+
+_default_manager = MarketplaceRulesManager(
+    default_snapshot=_DEFAULT_SNAPSHOT,
+    rule_factory=ConfiguredMarketplaceRule.from_config,
+)
+
+
 class MarketplaceRegistry:
     """Registry for marketplace rules and domain-to-store lookup."""
 
-    _rules: list[MarketplaceRule] = [
-        OzonRule(),
-        WildberriesRule(),
-        YandexMarketRule(),
-        AvitoRule(),
-        MegamarketRule(),
-    ]
+    @classmethod
+    def get_manager(cls) -> MarketplaceRulesManager:
+        """Return the underlying rules manager."""
+        return _default_manager
+
+    @classmethod
+    def configure(cls, path: str | Path | None) -> bool:
+        """Configure external marketplace rules file and perform initial load."""
+        return _default_manager.configure(path)
+
+    @classmethod
+    def reload(cls) -> bool:
+        """Force reload of the configured marketplace rules file."""
+        return _default_manager.reload()
+
+    @classmethod
+    def reload_if_changed(cls) -> bool:
+        """Reload the configured marketplace rules file if its stat signature changed."""
+        return _default_manager.reload_if_changed()
+
+    @classmethod
+    def reset_to_defaults(cls) -> None:
+        """Reset registry state back to built-in default rules."""
+        _default_manager.reset_to_defaults()
 
     @classmethod
     def register(cls, rule: MarketplaceRule) -> None:
         """Register a new marketplace rule."""
-        cls._rules.append(rule)
+        _default_manager.register_extra_rule(rule)
 
     @classmethod
     def get_rule(cls, url_or_domain: str) -> MarketplaceRule | None:
@@ -183,8 +243,9 @@ class MarketplaceRegistry:
         domain = extract_domain(url_or_domain) or url_or_domain.lower().strip()
         if domain.startswith("www."):
             domain = domain[4:]
-        for rule in cls._rules:
-            if rule.matches(domain):
+        snapshot = _default_manager.get_snapshot()
+        for rule in snapshot.rules:
+            if isinstance(rule, (BaseMarketplaceRule, MarketplaceRule)) and rule.matches(domain):
                 logger.debug(
                     "Marketplace rule '%s' matched for domain %s",
                     rule.store_name,
@@ -217,6 +278,8 @@ class MarketplaceRegistry:
 
 __all__ = [
     "AvitoRule",
+    "BaseMarketplaceRule",
+    "ConfiguredMarketplaceRule",
     "MarketplaceRegistry",
     "MarketplaceRule",
     "MegamarketRule",

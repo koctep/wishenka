@@ -373,11 +373,6 @@ def derive_store_name(
     if brand and brand.strip():
         return brand.strip()
 
-    # Check known stores first (including aliases)
-    for known_domain, name in KNOWN_STORES.items():
-        if domain == known_domain or domain.endswith("." + known_domain):
-            return name
-
     try:
         from wishenka.items.marketplaces import MarketplaceRegistry
 
@@ -386,6 +381,11 @@ def derive_store_name(
             return reg_name
     except ImportError:
         pass
+
+    # Fallback to static known stores (including aliases)
+    for known_domain, name in KNOWN_STORES.items():
+        if domain == known_domain or domain.endswith("." + known_domain):
+            return name
 
     return domain
 

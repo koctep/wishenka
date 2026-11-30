@@ -169,6 +169,9 @@ make check
 | `WISHENKA_SQLITE_DB_PATH` | `sqlite_db_path` | `str` | `"data/wishenka.db"` | Путь к файлу базы данных SQLite. |
 | `WISHENKA_DATABASE_URL` | `database_url` | `str` | `"sqlite+aiosqlite:///data/wishenka.db"` | URL подключения SQLAlchemy/aiosqlite. |
 | `WISHENKA_BOT_TOKEN` | `bot_token` | `str` | `""` | Секретный токен Telegram Bot API. |
+| `WISHENKA_MARKETPLACE_RULES_PATH` | `marketplace_rules_path` | `str \| None` | `None` | Путь к внешнему YAML/JSON-файлу правил маркетплейсов и трекинг-параметров. |
+| `WISHENKA_MARKETPLACE_RULES_HOT_RELOAD_ENABLED` | `marketplace_rules_hot_reload_enabled` | `bool` | `True` | Включает фоновый hot-reload правил маркетплейсов в FastAPI `lifespan`. |
+| `WISHENKA_MARKETPLACE_RULES_RELOAD_INTERVAL_SECONDS` | `marketplace_rules_reload_interval_seconds` | `float` | `5.0` | Интервал опроса `stat` внешнего файла правил в секундах (`> 0`). |
 
 Форматтеры `TextFormatter` и `JsonFormatter` определены в `wishenka/logging.py`. При логировании HTTP-путей (`ShareTokenAccessFilter`, `RequestLoggingMiddleware`, `BrowserSecurityMiddleware`) используется общая функция `sanitize_log_path` (`wishenka/web/security.py`), маскирующая capability-токены в `/api/public/wishlists/{token}`, `/share/{token}`, `/invite/{token}` и `/invite/{token}/join`.
 
