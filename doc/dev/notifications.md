@@ -471,7 +471,10 @@ transaction protocol (`async def transaction(self, work: Callable[[AsyncConnecti
 implemented by both `WishlistStore` and `NoticeStore`.
 
 `NoticeStore` (`wishenka/notices/store.py`) exposes public transaction and reminder methods so
-`NoticeWorker` and `wishenka/notices/` modules never reach into `NoticeStore._store`:
+`NoticeWorker` and `wishenka/notices/` modules never reach into `NoticeStore._store`.
+`WishlistStore` is imported only under `if TYPE_CHECKING:` (with `from __future__ import annotations`)
+for type annotations, so `wishenka.notices.store` has no runtime import of `wishenka.wishlists.store`
+and remains safe regardless of package import order:
 
 - **`NoticeStore.transaction(work)`**: Runs `work(conn)` inside a single `BEGIN IMMEDIATE`
   transaction via the underlying `WishlistStore`.

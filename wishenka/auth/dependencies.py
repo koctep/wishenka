@@ -1,7 +1,8 @@
 """FastAPI security dependencies for resolving authentication context."""
 
 import logging
-from typing import Annotated, Any
+from contextlib import AbstractAsyncContextManager
+from typing import Annotated, Protocol, runtime_checkable
 
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import text
@@ -19,11 +20,11 @@ from wishenka.users.store import UserStore
 logger = logging.getLogger("wishenka.auth")
 
 
-def _wishlist_store_type() -> Any:
-    """Load WishlistStore after its module has finished initializing."""
-    from wishenka.wishlists.store import WishlistStore
+@runtime_checkable
+class _ReadTransactionStore(Protocol):
+    """Structural interface for stores providing read-only transactions."""
 
-    return WishlistStore
+    def read_transaction(self) -> AbstractAsyncContextManager[AsyncConnection]: ...
 
 
 def get_settings(request: Request) -> Settings:
@@ -54,7 +55,7 @@ async def _is_session_active(
     if not isinstance(engine, AsyncEngine):
         return True
 
-    if isinstance(wishlist_store, _wishlist_store_type()):
+    if isinstance(wishlist_store, _ReadTransactionStore):
         async with wishlist_store.read_transaction() as conn:
             return await _session_row_active(conn, settings, claims)
 

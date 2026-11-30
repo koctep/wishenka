@@ -8,7 +8,7 @@ import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 from sqlalchemy import text
 from sqlalchemy.engine import RowMapping
@@ -27,7 +27,9 @@ from wishenka.notices.models import (
     STATUS_SKIPPED,
 )
 from wishenka.notices.rate import block_until, reserve_permit
-from wishenka.wishlists.store import WishlistStore
+
+if TYPE_CHECKING:
+    from wishenka.wishlists.store import WishlistStore
 
 T = TypeVar("T")
 
