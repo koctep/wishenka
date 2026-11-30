@@ -233,12 +233,20 @@ rejected by the optional authentication dependency.
   still rejected by the type check. `description` and `event_title` have no
   character ceiling. Empty or spaces-only means unset. An invalid `event_date`
   is `422` with `loc` `["body", "event_date"]`. Nothing is created on `422`. An
-  empty `{}` body is not accepted (WISHENKA-296). After `create_wishlist` returns,
-  `execute()` logs `wishlist_mutation_committed` with `operation=create_wishlist`,
-  before `get_wishlist_repository()` commits. That record is not proof the commit
-  succeeded, and a refused create does not write it. The Mini App sends this
-  request only from one deliberate confirmation of the create form; opening the
-  form does not call it ([miniapp.md](miniapp.md#1-wishlist-creation)).
+  empty `{}` body is not accepted (WISHENKA-296). Supports an optional
+  `Idempotency-Key` header (`1..128` characters matching `[A-Za-z0-9._:-]`;
+  malformed keys return `400`, WISHENKA-322): inside a single
+  `store.run_repository(work)` (`BEGIN IMMEDIATE`) transaction, an active
+  `wl_idempotency_records` row with matching `(actor_id, idempotency_key)` and
+  `request_hash` replays the original `201` owner JSON without creating a second
+  list, while a mismatched payload/operation hash returns `409 Conflict`
+  (`IdempotencyConflictError`). Route-level `wishlist_created` and
+  `wishlist_mutation_committed` (`operation=create_wishlist`) logs are emitted only
+  after `store.run_repository` commits on a new creation; replays emit
+  `idempotency_replay_hit`, and conflicts emit `wishlist_idempotency_conflict`.
+  The Mini App sends this request only from one deliberate confirmation of the
+  create form; opening the form does not call it
+  ([miniapp.md](miniapp.md#1-wishlist-creation)).
 
 - `GET /api/wishlists`: Lists the caller's active memberships. Set `include_archived=true` to
   include archived lists. `list_accessible_wishlists` still opens each list in
@@ -2547,6 +2555,8 @@ A non-busy failure after this record is logged by
 | `wishlist_deleted_by_owner` | `INFO` | Owner delete succeeded (also on an idempotent repeat) | `wishlist_id`, `user_id`, `retention_days`, `outcome` (`deleted` or `already_deleted`) |
 | `public_link_rate_limited` | `WARNING` | Public share/invite link throttled (`wishenka.web.rate_limit`). `HEAD` and `GET` on `/share/{token}` and `/invite/{token}` share one bucket; an over-limit `HEAD` is logged here before routing | `route` (`/share/{token}`, `/invite/{token}`, `/invite/{token}/join`), `method` (`GET`, `HEAD`, or `POST`), `client_ip`, `retry_after` |
 | `item_missing_parent_wishlist` | `ERROR` | `WishItem.wishlist` is `None` in `_require_item_wishlist` | `item_id`, `wishlist_id` |
+| `idempotency_replay_hit` | `INFO` | Idempotent `POST /api/wishlists` replayed stored `201` response (`wishenka.web.wishlists`, WISHENKA-322) | `operation="create_wishlist"`, `user_id`, `response_status` |
+| `wishlist_idempotency_conflict` | `WARNING` | `Idempotency-Key` reused on `POST /api/wishlists` with mismatched payload/operation (`409 Conflict`, WISHENKA-322) | `reason="idempotency_conflict"`, `operation="create_wishlist"`, `user_id` |
 
 `view_history_recorded` is written once, by the domain record operation, logger
 `wishenka.wishlists`. `view_history_listed` is written once, by the domain list

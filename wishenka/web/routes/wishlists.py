@@ -1,22 +1,31 @@
 """Authenticated wishlist management and public sharing endpoints."""
 
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, field_validator, model_validator
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from wishenka.auth.dependencies import get_current_user, get_optional_current_user, get_settings
 from wishenka.auth.models import AuthenticatedUser
 from wishenka.config import Settings
 from wishenka.sqlite import is_sqlite_busy
-from wishenka.web.dependencies import WishlistReadRepo, WishlistRepo
-from wishenka.web.idempotency import compute_request_hash, parse_idempotency_key
+from wishenka.web.dependencies import WishlistReadRepo, WishlistRepo, get_wishlist_store
+from wishenka.web.idempotency import (
+    build_replay_response,
+    compute_request_hash,
+    parse_idempotency_key,
+    retention_hours_from_request,
+)
 from wishenka.web.routes.reservations import execute as execute_reservation
 from wishenka.wishlists.exceptions import (
+    IdempotencyConflictError,
     InvalidInviteTokenError,
     PermissionDeniedError,
     WishlistArchivedError,
@@ -41,6 +50,7 @@ from wishenka.wishlists.service import (
     project_reservation_action,
     record_share_view_if_authenticated,
 )
+from wishenka.wishlists.store import WishlistStore
 
 router = APIRouter()
 logger = logging.getLogger("wishenka.web.wishlists")
@@ -103,7 +113,6 @@ async def execute[T](
             raise RuntimeError("WishlistRepository dependency is required")
         result = await action(RepoWishlistOps(repo))
         if operation in {
-            "create_wishlist",
             "update_wishlist",
             "change_status",
             "reset_share",
@@ -245,8 +254,16 @@ def projection(
 
 @router.post("/api/wishlists", status_code=201)
 async def create_wishlist(
-    request: Request, body: WishlistCreateInput, user: User, repo: WishlistRepo
-) -> dict[str, Any]:
+    request: Request,
+    body: WishlistCreateInput,
+    user: User,
+    store: Annotated[WishlistStore, Depends(get_wishlist_store)],
+) -> Response:
+    key = parse_idempotency_key(request)
+    fingerprint = compute_request_hash(
+        "create_wishlist", {"actor_id": user.telegram_id}, body.model_dump(mode="json")
+    )
+
     async def action(service: Any) -> dict[str, Any]:
         settings = getattr(request.app.state, "settings", None)
         ttl_seconds = getattr(settings, "invite_token_ttl_seconds", None)
@@ -259,19 +276,98 @@ async def create_wishlist(
             event_date=body.event_date,
             invite_token_expires_in=expires_in,
         )
-        logger.info(
-            "Wishlist created: id=%s by user=%s",
-            wl.id,
+        return projection(wl, user, False, is_favorite=False)
+
+    async def work(repo: WishlistRepository) -> tuple[int, str, str, int | None]:
+        now = datetime.now(UTC)
+        if key is not None:
+            existing = (
+                await repo.conn.execute(
+                    text(
+                        "SELECT request_hash, response_status, response_content_type, "
+                        "response_body, expires_at FROM wl_idempotency_records "
+                        "WHERE actor_id=:actor AND idempotency_key=:key"
+                    ),
+                    {"actor": user.telegram_id, "key": key},
+                )
+            ).one_or_none()
+            if existing is not None and datetime.fromisoformat(existing.expires_at) > now:
+                if existing.request_hash != fingerprint:
+                    raise IdempotencyConflictError()
+                return (
+                    int(existing.response_status),
+                    str(existing.response_content_type),
+                    str(existing.response_body),
+                    None,
+                )
+        result = await execute(request, action, repo=repo)
+        response_body = json.dumps(
+            jsonable_encoder(result), ensure_ascii=False, separators=(",", ":")
+        )
+        if key is not None:
+            await repo.conn.execute(
+                text(
+                    "INSERT OR REPLACE INTO wl_idempotency_records "
+                    "(actor_id, idempotency_key, request_hash, response_status, "
+                    "response_content_type, response_body, created_at, expires_at) "
+                    "VALUES (:actor, :key, :hash, 201, 'application/json', :body, :now, :expires)"
+                ),
+                {
+                    "actor": user.telegram_id,
+                    "key": key,
+                    "hash": fingerprint,
+                    "body": response_body,
+                    "now": now.isoformat(),
+                    "expires": (
+                        now + timedelta(hours=retention_hours_from_request(request))
+                    ).isoformat(),
+                },
+            )
+        return 201, "application/json", response_body, int(result["id"])
+
+    try:
+        response_status, content_type, response_body, created_id = await store.run_repository(work)
+    except IdempotencyConflictError as exc:
+        logger.warning(
+            "Wishlist creation idempotency conflict for user %s",
             user.telegram_id,
             extra={
-                "event": "wishlist_created",
-                "wishlist_id": wl.id,
+                "event": "wishlist_idempotency_conflict",
+                "reason": "idempotency_conflict",
+                "operation": "create_wishlist",
                 "user_id": user.telegram_id,
             },
         )
-        return projection(wl, user, False, is_favorite=False)
-
-    return await execute(request, action, repo=repo)
+        raise HTTPException(
+            status_code=409, detail="Idempotency key conflicts with request"
+        ) from exc
+    if created_id is not None:
+        logger.info(
+            "Wishlist created: id=%s by user=%s",
+            created_id,
+            user.telegram_id,
+            extra={
+                "event": "wishlist_created",
+                "wishlist_id": created_id,
+                "user_id": user.telegram_id,
+            },
+        )
+        logger.info(
+            "Wishlist mutation committed: create_wishlist",
+            extra={"event": "wishlist_mutation_committed", "operation": "create_wishlist"},
+        )
+    else:
+        logger.info(
+            "Idempotent wishlist creation replayed for user %s",
+            user.telegram_id,
+            extra={
+                "event": "idempotency_replay_hit",
+                "operation": "create_wishlist",
+                "user_id": user.telegram_id,
+                "response_status": response_status,
+            },
+        )
+    return build_replay_response(response_status, content_type, response_body)
 
 
 @router.get("/api/wishlists")

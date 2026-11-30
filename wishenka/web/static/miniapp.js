@@ -480,6 +480,7 @@ async function showCreate() {
   const inputs = {};
   const wraps = {};
   let submitting = false;
+  let pendingKey = null;
   for (const [name, label, type, hint] of [
     ['name', 'create.field_title', 'text', 'title'],
     ['description', 'wishlist_settings.field_description', 'text', 'description'],
@@ -572,8 +573,14 @@ async function showCreate() {
       return 'invalid';
     }
     let list;
-    try { list = await api('/api/wishlists', {method: 'POST', body: JSON.stringify(data)}); }
+    if (!pendingKey) pendingKey = nextIdempotencyKey();
+    try {
+      list = await api('/api/wishlists', {
+        method: 'POST', headers: {'Idempotency-Key': pendingKey}, body: JSON.stringify(data)
+      });
+    }
     catch (error) { return mapFailure(error); }
+    pendingKey = null;
     if (!(await showList(list.id))) {
       await goHome();
       status(t('miniapp.list.load_failed'), 'error');
@@ -581,7 +588,8 @@ async function showCreate() {
     return 'created';
   }
   for (const [name, input] of Object.entries(inputs)) {
-    input.addEventListener('input', () => fields.clear(name));
+    input.addEventListener('input', () => { pendingKey = null; fields.clear(name); });
+    input.addEventListener('change', () => { pendingKey = null; });
   }
   form.addEventListener('submit', async event => {
     event.preventDefault();

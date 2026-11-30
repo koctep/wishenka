@@ -646,13 +646,18 @@ and the form is enough). Product wording: `in-docs/spec.md` 4.2 and UC-01.
   [wishlists.md](wishlists.md). A `422` whose `detail[].type` is `wishlist_name_too_long`
   shows the too-long catalog string. Any other name failure, including
   `wishlist_name_required`, shows the required-name string.
-- **Submit** (form submit handler): `preventDefault`, ignored while `submitting`,
+- **Submit & Idempotency** (form submit handler): `preventDefault`, ignored while `submitting`,
   previous errors cleared, client validation, then
   `withPending(createBtn, send, miniapp.create.pending)`.
-  `send()` calls `setBusy(true)` (Cancel disabled, inputs `readonly`) and posts once.
-  Repeated taps and Enter while that request is in flight do not send another.
-  On success, `showList(list.id)`. If that list load fails it calls `goHome()` and then
-  writes `miniapp.list.load_failed` as an error (the list already exists).
+  `send()` calls `setBusy(true)` (Cancel disabled, inputs `readonly`), lazily allocates
+  `pendingKey = nextIdempotencyKey()` if unset, and posts once with header
+  `'Idempotency-Key': pendingKey`. Repeated taps and Enter while that request is in flight do not
+  send another. If the request fails (network error, 5xx, or other error) and the user retries
+  without editing fields, the same `pendingKey` is reused so `POST /api/wishlists` replays safely.
+  Any `input` or `change` event on any form field clears `pendingKey` so edited submissions get a
+  fresh key. On success, `pendingKey` is cleared and `showList(list.id)` opens; if that list load
+  fails it calls `goHome()` and then writes `miniapp.list.load_failed` as an error (the list
+  already exists).
 - **Errors**: `mapFailure` reads `err.body.detail`. A `422` on `name` uses
   `nameErrorFromDetail`: type `wishlist_name_too_long` is the too-long string, and any
   other name failure is `error_title_required`. A `422` on `event_date` is the date
@@ -697,8 +702,11 @@ defect (WISHENKA-321); do not extend `err.body` to other statuses until it is fi
 
 #### Known Limits
 
-- No idempotency key: a retry after a lost response or a proxy 502/504 can create a second list
-  (WISHENKA-322); the owner can delete it (WISHENKA-295).
+- Idempotent retry key (`WISHENKA-322`): `showCreate()` retains `pendingKey` across failed
+  retries when fields are unchanged, and resets it on any field edit (`input`/`change`), on
+  success, or when leaving/reopening the form. An unedited retry after a lost response replays the
+  original `201` list; an edited retry submits a new attempt with a new key (and does not modify or
+  delete an earlier committed list).
 - A wishlist already stored with an empty name stays readable. The UI shows
   `miniapp.common.untitled_wishlist` when `name` is `""`. Opening the list does not
   rewrite the title. The next save must supply a real name. A stored name that is only

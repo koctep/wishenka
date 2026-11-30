@@ -1,8 +1,9 @@
-# Client Idempotency Keys (Booking & Gift Receipt)
+# Client Idempotency Keys (Wishlist Creation, Booking & Gift Receipt)
 
-Introduced in [WISHENKA-61](https://pypost.atlassian.net/browse/WISHENKA-61). Protects booking and
-gift-receipt mutation endpoints against duplicate side effects caused by mobile network retries,
-double-taps, or `503 Service Unavailable` lock-contention retries.
+Introduced in [WISHENKA-61](https://pypost.atlassian.net/browse/WISHENKA-61) and extended to
+wishlist creation in [WISHENKA-322](https://pypost.atlassian.net/browse/WISHENKA-322). Protects
+wishlist creation, booking, and gift-receipt mutation endpoints against duplicate side effects caused
+by mobile network retries, double-taps, or `503 Service Unavailable` lock-contention retries.
 
 ## Overview
 
@@ -20,6 +21,7 @@ double-taps, or `503 Service Unavailable` lock-contention retries.
 
 | Endpoint | Route Handler | `operation` | Response Media Type |
 | --- | --- | --- | --- |
+| `POST /api/wishlists` | `wishlists.create_wishlist` | `create_wishlist` | `application/json` |
 | `POST /api/wishlists/{wishlist_id}/items/{item_id}/reservations` | `reservations.create_reservation` | `create_reservation` | `application/json` |
 | `PATCH /api/wishlists/{wishlist_id}/items/{item_id}/reservations/{reservation_id}` | `reservations.update_reservation_quantity` | `update_reservation_quantity` | `application/json` |
 | `POST /api/wishlists/{wishlist_id}/items/{item_id}/reservations/{reservation_id}/cancel` | `reservations.cancel_reservation` | `cancel_reservation` | `application/json` |
@@ -115,6 +117,26 @@ Implemented in [`wishenka/wishlists/store.py`](../../wishenka/wishlists/store.py
 > do not read a second wishlist service, so a repeated key still hits the store
 > deduplication path.
 
+### Wishlist Creation (`wishlists.create_wishlist`)
+
+Implemented in [`wishenka/web/routes/wishlists.py`](../../wishenka/web/routes/wishlists.py):
+
+- **Single transaction boundary (`store.run_repository`):** Unlike item-scoped mutations,
+  `POST /api/wishlists` has no pre-existing wishlist or item. The route injects `WishlistStore` via
+  `get_wishlist_store` and runs a single `store.run_repository(work)` (`BEGIN IMMEDIATE`)
+  transaction rather than opening a separate `WishlistRepo` dependency.
+- **Request fingerprint:** `parse_idempotency_key(request)` validates any `Idempotency-Key` header
+  before database access (`400` on invalid key), and `compute_request_hash("create_wishlist", {"actor_id": user.telegram_id}, body.model_dump(mode="json"))` binds the key to the actor, operation, and all validated creation fields.
+- **Lookup, create, and persist:** Inside `work(repo)`, an active (`expires_at > now`)
+  `wl_idempotency_records` row with a matching `request_hash` replays the stored
+  `(201, "application/json", response_body)` without creating a second list; a mismatched hash
+  raises `IdempotencyConflictError` (`409 Conflict`). On a miss or expired row, `create_wishlist`
+  executes normally, encodes the owner projection with `jsonable_encoder`, and writes the
+  `wl_idempotency_records` row in the same transaction.
+- **Post-commit logging:** `wishlist_created` and `wishlist_mutation_committed` route logs are
+  emitted only after `store.run_repository(work)` commits for a new creation; replays emit
+  `idempotency_replay_hit` instead. Unkeyed requests omit lookup and record insertion.
+
 ## TMA Frontend Key Lifecycle
 
 All three TMA client surfaces generate a per-action key (`window.crypto.randomUUID()` with an
@@ -135,6 +157,12 @@ All three TMA client surfaces generate a per-action key (`window.crypto.randomUU
   ([`wishenka/web/static/miniapp.js`](../../wishenka/web/static/miniapp.js)):
   `publicView` keeps `pendingKey` in closure scope for the Reserve button, clearing it on success
   or any non-`503` HTTP error while preserving it on `503` or network errors.
+- **Wishlist creation form (`showCreate`)**
+  ([`wishenka/web/static/miniapp.js`](../../wishenka/web/static/miniapp.js)):
+  `showCreate` keeps `pendingKey` in closure scope, lazily allocates it with
+  `nextIdempotencyKey()` on submit after client validation, sends it as `Idempotency-Key`, retains
+  it across network/5xx/unsuccessful retries with unchanged fields, clears it on any `input` or
+  `change` event on any form field, and clears it on success before navigating to `showList`.
 
 ## Configuration & Retention Cleanup
 
@@ -154,9 +182,11 @@ public invite tokens, wish titles, and Surprise Invariant details are never logg
 | Event | Level | Logger | Fields |
 | --- | --- | --- | --- |
 | `idempotency_replay_hit` | `INFO` | `wishenka.wishlists.store` | `item_id`, `operation`, `response_status` |
+| `idempotency_replay_hit` | `INFO` | `wishenka.web.wishlists` | `operation="create_wishlist"`, `user_id`, `response_status` |
 | `idempotency_records_purged` | `INFO` | `wishenka.wishlists.store` | `purged_count` (emitted only when `> 0`) |
 | `background_cleanup_completed` | `INFO` | `wishenka.wishlists.cleanup` | includes `idempotency_records_cleaned` |
 | `idempotency_key_invalid` | `WARNING` | `wishenka.web.idempotency` | `method`, `route_path`, `key_length` |
+| `wishlist_idempotency_conflict` | `WARNING` | `wishenka.web.wishlists` | `reason="idempotency_conflict"`, `operation="create_wishlist"`, `user_id` |
 | `reservation_idempotency_conflict` | `WARNING` | `wishenka.web.reservations` | `reason="idempotency_conflict"`, `operation`, `item_id` / `reservation_id` |
 | `receipt_idempotency_conflict` | `WARNING` | `wishenka.web.receipts` | `reason="idempotency_conflict"`, `item_id` |
 | `receipt_refused` | `WARNING` | `wishenka.web.receipts_ui` | `reason="idempotency_conflict"`, `item_id` |

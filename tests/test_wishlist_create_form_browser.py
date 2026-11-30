@@ -73,6 +73,10 @@ PRELOAD = """(() => {
     state.counts[key] += 1;
     if (key === 'create') state.lastCreateBody = options.body || null;
     const mode = state.mode[key] || 'real';
+    if (mode === 'lost') {
+      await real(input, options);
+      throw new TypeError('simulated lost response');
+    }
     if (mode === '500') {
       return new Response('{}', {status: 500, headers: {'content-type': 'application/json'}});
     }
@@ -664,6 +668,30 @@ def test_failed_creation_keeps_the_form_and_a_retry_creates_exactly_one_list(
     assert _counts(page)["create"] == 2
 
 
+def test_retry_after_committed_response_is_lost_creates_only_one_list(
+    open_home: OpenHome, wishlist_server: BrowserServer
+) -> None:
+    """A network error after the server commits must not duplicate the user's list."""
+    page = open_home("en")
+    _open_form(page)
+    _set(page, "name", "Birthday")
+    _mode(page, "create", "lost")
+    page.click(SUBMIT)
+    message = json.dumps(_text("en", "miniapp.home.create_failed"))
+    page.wait_for(
+        "lost response reported",
+        f"document.getElementById('status').innerText === {message}",
+        timeout=WAIT,
+    )
+    assert [item["name"] for item in _lists(wishlist_server)] == ["Birthday"]
+
+    _mode(page, "create", "real")
+    page.click(SUBMIT)
+    page.wait_for("created list opens", f"!!document.querySelector('{LIST_TITLE}')", timeout=WAIT)
+    assert _counts(page)["create"] == 2
+    assert [item["name"] for item in _lists(wishlist_server)] == ["Birthday"]
+
+
 def test_list_load_failure_after_a_committed_creation_returns_home_without_a_second_list(
     open_home: OpenHome, wishlist_server: BrowserServer
 ) -> None:
@@ -935,3 +963,24 @@ def test_edge_bom_stays_in_the_submitted_name(
     body = json.loads(page.evaluate("window.__t.lastCreateBody"))
     assert body["name"] == "\ufeffHi"
     assert [item["name"] for item in _lists(wishlist_server)] == ["\ufeffHi"]
+
+
+def test_changed_form_after_lost_response_starts_new_attempt(
+    open_home: OpenHome, wishlist_server: BrowserServer
+) -> None:
+    page = open_home("en")
+    _open_form(page)
+    _set(page, "name", "Original")
+    _mode(page, "create", "lost")
+    page.click(SUBMIT)
+    message = json.dumps(_text("en", "miniapp.home.create_failed"))
+    page.wait_for(
+        "lost response reported",
+        f"document.getElementById('status').innerText === {message}",
+        timeout=WAIT,
+    )
+    _set(page, "name", "Changed")
+    _mode(page, "create", "real")
+    page.click(SUBMIT)
+    page.wait_for("new list opens", f"!!document.querySelector('{LIST_TITLE}')", timeout=WAIT)
+    assert sorted(item["name"] for item in _lists(wishlist_server)) == ["Changed", "Original"]
