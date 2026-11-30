@@ -5,9 +5,10 @@ import ipaddress
 import logging
 import os
 import socket
+import ssl
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -747,18 +748,119 @@ class SSRFSafeNetworkBackend(httpcore.AsyncNetworkBackend):
         await self._inner.sleep(seconds)
 
 
-class SSRFSafeTransport(httpx.AsyncHTTPTransport):
+_DEFAULT_LIMITS = httpx.Limits(
+    max_connections=100,
+    max_keepalive_connections=20,
+    keepalive_expiry=5.0,
+)
+
+_HTTPCORE_EXC_MAP: dict[type[Exception], type[httpx.HTTPError]] = {
+    httpcore.TimeoutException: httpx.TimeoutException,
+    httpcore.ConnectTimeout: httpx.ConnectTimeout,
+    httpcore.ReadTimeout: httpx.ReadTimeout,
+    httpcore.WriteTimeout: httpx.WriteTimeout,
+    httpcore.PoolTimeout: httpx.PoolTimeout,
+    httpcore.NetworkError: httpx.NetworkError,
+    httpcore.ConnectError: httpx.ConnectError,
+    httpcore.ReadError: httpx.ReadError,
+    httpcore.WriteError: httpx.WriteError,
+    httpcore.ProxyError: httpx.ProxyError,
+    httpcore.UnsupportedProtocol: httpx.UnsupportedProtocol,
+    httpcore.ProtocolError: httpx.ProtocolError,
+    httpcore.LocalProtocolError: httpx.LocalProtocolError,
+    httpcore.RemoteProtocolError: httpx.RemoteProtocolError,
+}
+
+
+@contextmanager
+def _map_httpcore_exceptions() -> Iterator[None]:
+    """Map public httpcore transport/protocol exceptions to their httpx equivalents."""
+    try:
+        yield
+    except Exception as exc:
+        mapped_exc: type[httpx.HTTPError] | None = None
+        for from_exc, to_exc in _HTTPCORE_EXC_MAP.items():
+            if not isinstance(exc, from_exc):
+                continue
+            if mapped_exc is None or issubclass(to_exc, mapped_exc):
+                mapped_exc = to_exc
+        if mapped_exc is None:
+            raise
+        logger.debug(
+            "Mapped httpcore exception %s to %s",
+            type(exc).__name__,
+            mapped_exc.__name__,
+            extra={
+                "event": "ssrf_httpcore_exception_mapped",
+                "source_exception": type(exc).__name__,
+                "mapped_exception": mapped_exc.__name__,
+            },
+        )
+        raise mapped_exc(str(exc)) from exc
+
+
+class _AsyncResponseStream(httpx.AsyncByteStream):
+    """Wrap an httpcore async response byte stream with httpx exception mapping."""
+
+    def __init__(self, httpcore_stream: AsyncIterable[bytes]) -> None:
+        self._httpcore_stream = httpcore_stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        with _map_httpcore_exceptions():
+            async for part in self._httpcore_stream:
+                yield part
+
+    async def aclose(self) -> None:
+        close_fn = getattr(self._httpcore_stream, "aclose", None)
+        if callable(close_fn):
+            await close_fn()
+
+
+class SSRFSafeTransport(httpx.AsyncBaseTransport):
     """Custom HTTPX transport enforcing SSRF validation on every request and redirect hop."""
 
     def __init__(
         self,
-        *args: Any,
+        *,
+        verify: ssl.SSLContext | str | bool = True,
+        cert: str | tuple[str, str] | tuple[str, str, str] | None = None,
+        trust_env: bool = True,
+        http1: bool = True,
+        http2: bool = False,
+        limits: httpx.Limits = _DEFAULT_LIMITS,
+        proxy: Any = None,
+        uds: str | None = None,
+        local_address: str | None = None,
+        retries: int = 0,
+        socket_options: Iterable[Any] | None = None,
         policy: SSRFPolicy | None = None,
         settings: Settings | None = None,
-        **kwargs: Any,
+        inner_backend: httpcore.AsyncNetworkBackend | None = None,
     ) -> None:
         if settings is not None and policy is not None:
             raise ValueError("Provide at most one of 'settings' or 'policy', not both")
+        if proxy is not None:
+            logger.warning(
+                "SSRF transport rejected: proxy configuration is not supported",
+                extra={
+                    "event": "ssrf_transport_rejected",
+                    "reason": "proxy",
+                },
+            )
+            raise RuntimeError("Cannot install SSRF-safe network backend: proxy is not supported")
+        if uds is not None:
+            logger.warning(
+                "SSRF transport rejected: uds configuration is not supported",
+                extra={
+                    "event": "ssrf_transport_rejected",
+                    "reason": "uds",
+                },
+            )
+            raise RuntimeError("Cannot install SSRF-safe network backend: uds is not supported")
+        if inner_backend is not None and not isinstance(
+            inner_backend, httpcore.AsyncNetworkBackend
+        ):
+            raise TypeError("inner_backend must be an httpcore.AsyncNetworkBackend")
         if policy is not None:
             resolved_policy: SSRFPolicy | None = policy
             log_ssrf_policy_event(
@@ -780,37 +882,33 @@ class SSRFSafeTransport(httpx.AsyncHTTPTransport):
                 # Fail fast on invalid ambient env/.env settings at transport creation.
                 get_default_ssrf_policy()
             resolved_policy = None
-        super().__init__(*args, **kwargs)
+
+        ssl_context = httpx.create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
+        backend = inner_backend if inner_backend is not None else httpcore.AnyIOBackend()
+        safe_backend = SSRFSafeNetworkBackend(backend, policy=resolved_policy)
+
         self._policy = resolved_policy
-        pool = self._pool
-        if type(pool) is not httpcore.AsyncConnectionPool:
-            raise RuntimeError("Cannot install SSRF-safe network backend")
-        backend = getattr(pool, "_network_backend", None)
-        if not isinstance(backend, httpcore.AsyncNetworkBackend):
-            raise RuntimeError("Cannot install SSRF-safe network backend")
-        safe_backend = SSRFSafeNetworkBackend(backend, policy=self._policy)
-        pool._network_backend = safe_backend
-        if pool._network_backend is not safe_backend:
-            raise RuntimeError("Cannot install SSRF-safe network backend")
-        self._safe_pool = pool
         self._safe_backend = safe_backend
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            max_connections=limits.max_connections,
+            max_keepalive_connections=limits.max_keepalive_connections,
+            keepalive_expiry=limits.keepalive_expiry,
+            http1=http1,
+            http2=http2,
+            local_address=local_address,
+            retries=retries,
+            socket_options=socket_options,
+            network_backend=safe_backend,
+        )
+
+    @property
+    def network_backend(self) -> SSRFSafeNetworkBackend:
+        """Return the SSRF-safe network backend installed on the connection pool."""
+        return self._safe_backend
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         """Validate request URL scheme and destination IP before dispatching TCP connection."""
-        if (
-            self._pool is not self._safe_pool
-            or self._pool._network_backend is not self._safe_backend
-        ):
-            logger.warning(
-                "SSRF blocked: SSRF-safe network backend unavailable for host '%s'",
-                request.url.host,
-                extra={
-                    "event": "ssrf_blocked",
-                    "host": request.url.host,
-                    "reason": "unsafe_backend",
-                },
-            )
-            raise SSRFBlockedError("SSRF-safe network backend unavailable", reason="unsafe_backend")
         if request.url.username or request.url.password or "authorization" in request.headers:
             log_ssrf_credentials_blocked(host=request.url.host)
             raise SSRFBlockedError("URL credentials are forbidden", reason="credentials")
@@ -862,9 +960,38 @@ class SSRFSafeTransport(httpx.AsyncHTTPTransport):
                 },
             )
             try:
-                return await super().handle_async_request(request)
+                assert isinstance(request.stream, httpx.AsyncByteStream)
+                core_request = httpcore.Request(
+                    method=request.method,
+                    url=httpcore.URL(
+                        scheme=request.url.raw_scheme,
+                        host=request.url.raw_host,
+                        port=request.url.port,
+                        target=request.url.raw_path,
+                    ),
+                    headers=request.headers.raw,
+                    content=request.stream,
+                    extensions=request.extensions,
+                )
+                with _map_httpcore_exceptions():
+                    core_response = await self._pool.handle_async_request(core_request)
+                assert isinstance(core_response.stream, AsyncIterable)
+                return httpx.Response(
+                    status_code=core_response.status,
+                    headers=core_response.headers,
+                    stream=_AsyncResponseStream(core_response.stream),
+                    extensions=core_response.extensions,
+                )
             finally:
                 _pinned_ips_var.reset(token)
+
+    async def aclose(self) -> None:
+        """Close the underlying connection pool and release idle sockets."""
+        await self._pool.aclose()
+        logger.debug(
+            "Closed SSRFSafeTransport connection pool",
+            extra={"event": "ssrf_transport_closed"},
+        )
 
 
 __all__ = [

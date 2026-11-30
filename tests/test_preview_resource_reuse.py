@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import Thread
 from typing import cast
 
+import httpcore
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -26,42 +27,61 @@ from wishenka.web.app import create_app
 pytestmark = pytest.mark.timeout(30)
 
 
+def _to_httpx_request(core_request: httpcore.Request) -> httpx.Request:
+    scheme = core_request.url.scheme.decode("ascii")
+    host = core_request.url.host.decode("ascii")
+    port = core_request.url.port
+    target = core_request.url.target.decode("ascii")
+    netloc = f"{host}:{port}" if port is not None else host
+    return httpx.Request(
+        method=core_request.method.decode("ascii"),
+        url=f"{scheme}://{netloc}{target}",
+        headers=core_request.headers,
+    )
+
+
 @pytest.fixture
 def recording_origin(
     monkeypatch: pytest.MonkeyPatch,
-) -> list[tuple[httpx.AsyncHTTPTransport, httpx.Request]]:
+) -> list[tuple[httpcore.AsyncConnectionPool, httpx.Request]]:
     """Replace external I/O while retaining the safe transport and real HTTPX client."""
-    requests: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]] = []
+    requests: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]] = []
 
     async def resolve(host: str, port: int = 80) -> list[str]:
         return ["8.8.8.8"]
 
     async def respond(
-        transport: httpx.AsyncHTTPTransport, request: httpx.Request
-    ) -> httpx.Response:
-        requests.append((transport, request))
-        headers = {"Cache-Control": "public, max-age=300"}
+        pool: httpcore.AsyncConnectionPool, core_request: httpcore.Request
+    ) -> httpcore.Response:
+        request = _to_httpx_request(core_request)
+        requests.append((pool, request))
+        headers: list[tuple[bytes, bytes]] = [
+            (b"cache-control", b"public, max-age=300"),
+            (b"content-type", b"text/html; charset=utf-8"),
+        ]
         if request.url.path == "/private":
-            headers = {"Cache-Control": "private, no-store", "Set-Cookie": "sid=secret; Path=/"}
+            headers = [
+                (b"cache-control", b"private, no-store"),
+                (b"set-cookie", b"sid=secret; Path=/"),
+                (b"content-type", b"text/html; charset=utf-8"),
+            ]
         elif request.url.path == "/vary":
-            headers["Vary"] = "Accept-Language"
+            headers.append((b"vary", b"Accept-Language"))
         elif request.url.path == "/cookie":
-            headers["Set-Cookie"] = "sid=secret; Path=/"
+            headers.append((b"set-cookie", b"sid=secret; Path=/"))
         elif request.url.path == "/expired":
-            headers["Cache-Control"] = "public, max-age=0"
-        body = "<html><head><title>Product</title></head></html>"
+            headers = [
+                (b"cache-control", b"public, max-age=0"),
+                (b"content-type", b"text/html; charset=utf-8"),
+            ]
+        body = b"<html><head><title>Product</title></head></html>"
         if request.url.path == "/untitled":
-            body = "<html><body></body></html>"
-        return httpx.Response(
-            200,
-            headers=headers,
-            text=body,
-            request=request,
-        )
+            body = b"<html><body></body></html>"
+        return httpcore.Response(200, headers=headers, content=body)
 
     monkeypatch.setattr("wishenka.items.fetcher.resolve_and_validate_host", resolve)
     monkeypatch.setattr("wishenka.items.ssrf.resolve_and_validate_host", resolve)
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    monkeypatch.setattr(httpcore.AsyncConnectionPool, "handle_async_request", respond)
     return requests
 
 
@@ -84,7 +104,7 @@ def preview_app(tmp_path: Path) -> Iterator[tuple[TestClient, str]]:
 
 def test_public_preview_is_reused_in_actual_ui(
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
 ) -> None:
     """Two requests for one publicly cacheable product perform one origin fetch."""
     client, endpoint = preview_app
@@ -97,7 +117,7 @@ def test_public_preview_is_reused_in_actual_ui(
 
 def test_preview_preserves_access_checks_and_never_creates_items(
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
 ) -> None:
     """Denied previews do not fetch, and a successful preview does not create an item."""
     client, endpoint = preview_app
@@ -222,7 +242,7 @@ def test_imported_currency_survives_wish_edit(
 
 def test_cache_lookup_logs_outcome_without_url(
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Cache observability identifies reuse without revealing the key."""
@@ -242,7 +262,7 @@ def test_cache_lookup_logs_outcome_without_url(
 
 def test_uncached_requests_share_transport_without_sharing_cookies(
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
 ) -> None:
     """Non-cacheable responses still use one pool without forwarding origin cookies."""
     client, endpoint = preview_app
@@ -306,7 +326,7 @@ def test_uncached_previews_reuse_real_http_connection(
 
 def test_cache_expiry_and_distinct_urls(
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fresh data is reused, different URLs are distinct, and expired data refetches."""
@@ -330,7 +350,7 @@ def test_cache_expiry_and_distinct_urls(
 @pytest.mark.timeout(120)
 def test_cache_capacity_evicts_least_recently_used(
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
 ) -> None:
     """The 256-entry cache retains a refreshed item and evicts the least recent."""
     client, endpoint = preview_app
@@ -352,7 +372,7 @@ def test_cache_capacity_evicts_least_recently_used(
 def test_nonshareable_responses_are_not_cached(
     path: str,
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
 ) -> None:
     """Private, cookie-bearing, varied, stale and query responses are never shared."""
     client, endpoint = preview_app
@@ -367,7 +387,7 @@ def test_nonshareable_responses_are_not_cached(
 
 def test_distinct_queries_are_fetched_separately(
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
 ) -> None:
     client, endpoint = preview_app
     for color in ("red", "blue"):
@@ -382,7 +402,7 @@ def test_distinct_queries_are_fetched_separately(
 
 def test_dns_is_revalidated_before_reuse(
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A formerly public destination cannot be served when DNS becomes private."""
@@ -403,7 +423,7 @@ def test_dns_is_revalidated_before_reuse(
 
 def test_plain_text_does_not_fetch(
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
 ) -> None:
     client, endpoint = preview_app
     response = client.post(endpoint, data={"raw_input": "A plain gift"})
@@ -413,27 +433,29 @@ def test_plain_text_does_not_fetch(
 
 def test_concurrent_responses_do_not_share_cookies(
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Concurrent origin requests rendezvous without sharing their cookies."""
     client, endpoint = preview_app
-    respond = httpx.AsyncHTTPTransport.handle_async_request
+    respond = httpcore.AsyncConnectionPool.handle_async_request
     both_arrived = asyncio.Event()
     arrivals: list[str] = []
     arrivals_at_release: list[int] = []
 
-    async def send(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
-        arrivals.append(request.url.path)
+    async def send(
+        pool: httpcore.AsyncConnectionPool, request: httpcore.Request
+    ) -> httpcore.Response:
+        arrivals.append(request.url.target.decode("ascii"))
         if len(arrivals) == 2:
             both_arrived.set()
         # Record a missed rendezvous separately because preview fallback catches errors.
         with suppress(TimeoutError):
             await asyncio.wait_for(both_arrived.wait(), timeout=2)
         arrivals_at_release.append(len(arrivals))
-        return await respond(transport, request)
+        return await respond(pool, request)
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    monkeypatch.setattr(httpcore.AsyncConnectionPool, "handle_async_request", send)
 
     def submit(path: str) -> httpx.Response:
         return cast(
@@ -453,7 +475,7 @@ def test_concurrent_responses_do_not_share_cookies(
 
 def test_residual_text_is_not_shared_between_callers(
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
 ) -> None:
     client, endpoint = preview_app
     url = "https://shop.example.com/untitled"
@@ -615,28 +637,30 @@ def test_cache_construction_failure_closes_owned_transport(
 def test_failed_preview_retries_and_recovers(
     failure: str,
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failed lookup remains editable and a later successful response is fetched."""
     client, endpoint = preview_app
-    respond = httpx.AsyncHTTPTransport.handle_async_request
+    respond = httpcore.AsyncConnectionPool.handle_async_request
     attempts = 0
 
-    async def flaky(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+    async def flaky(
+        pool: httpcore.AsyncConnectionPool, request: httpcore.Request
+    ) -> httpcore.Response:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             if failure == "timeout":
-                raise httpx.ReadTimeout("timeout", request=request)
+                raise httpcore.ReadTimeout("timeout")
             if failure == "http":
-                return httpx.Response(503, request=request)
+                return httpcore.Response(503)
             if failure == "oversized":
-                return httpx.Response(200, headers={"Content-Length": "2097153"}, request=request)
-            return httpx.Response(200, text="checking your browser", request=request)
-        return await respond(transport, request)
+                return httpcore.Response(200, headers=[(b"content-length", b"2097153")])
+            return httpcore.Response(200, content=b"checking your browser")
+        return await respond(pool, request)
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", flaky)
+    monkeypatch.setattr(httpcore.AsyncConnectionPool, "handle_async_request", flaky)
     url = "https://shop.example.com/retry"
     first = client.post(endpoint, data={"raw_input": url})
     second = client.post(endpoint, data={"raw_input": url})
@@ -649,27 +673,25 @@ def test_failed_preview_retries_and_recovers(
 
 def test_unsafe_redirect_never_fetches_private_destination(
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, endpoint = preview_app
-    respond = httpx.AsyncHTTPTransport.handle_async_request
+    respond = httpcore.AsyncConnectionPool.handle_async_request
 
     async def redirect(
-        transport: httpx.AsyncHTTPTransport, request: httpx.Request
-    ) -> httpx.Response:
-        if request.url.path == "/redirect":
-            return httpx.Response(
-                302, headers={"Location": "http://127.0.0.1/private"}, request=request
-            )
-        return await respond(transport, request)
+        pool: httpcore.AsyncConnectionPool, request: httpcore.Request
+    ) -> httpcore.Response:
+        if request.url.target == b"/redirect":
+            return httpcore.Response(302, headers=[(b"location", b"http://127.0.0.1/private")])
+        return await respond(pool, request)
 
     async def resolve(host: str, port: int = 80) -> list[str]:
         if host == "127.0.0.1":
             raise SSRFBlockedError("private", host=host, ip_address=host, reason="forbidden_ip")
         return ["8.8.8.8"]
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", redirect)
+    monkeypatch.setattr(httpcore.AsyncConnectionPool, "handle_async_request", redirect)
     monkeypatch.setattr("wishenka.items.fetcher.resolve_and_validate_host", resolve)
     monkeypatch.setattr("wishenka.items.ssrf.resolve_and_validate_host", resolve)
     for _ in range(2):
@@ -680,7 +702,7 @@ def test_unsafe_redirect_never_fetches_private_destination(
 
 
 async def test_url_credentials_never_reach_origin(
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
 ) -> None:
     """Userinfo is rejected instead of sending Basic credentials to the origin."""
     result = await ItemPreviewService().fetch_preview(
@@ -692,24 +714,28 @@ async def test_url_credentials_never_reach_origin(
 
 def test_redirect_destinations_are_revalidated_before_cache_hit(
     preview_app: tuple[TestClient, str],
-    recording_origin: list[tuple[httpx.AsyncHTTPTransport, httpx.Request]],
+    recording_origin: list[tuple[httpcore.AsyncConnectionPool, httpx.Request]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, endpoint = preview_app
-    respond = httpx.AsyncHTTPTransport.handle_async_request
+    respond = httpcore.AsyncConnectionPool.handle_async_request
     private = False
     redirects = 0
 
-    async def origin(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+    async def origin(
+        pool: httpcore.AsyncConnectionPool, request: httpcore.Request
+    ) -> httpcore.Response:
         nonlocal redirects
-        if request.url.host == "shop.example.com":
+        if request.url.host == b"shop.example.com":
             redirects += 1
-            return httpx.Response(
+            return httpcore.Response(
                 302,
-                headers={"Location": "https://cdn.example.com/product", "Cache-Control": "public"},
-                request=request,
+                headers=[
+                    (b"location", b"https://cdn.example.com/product"),
+                    (b"cache-control", b"public"),
+                ],
             )
-        return await respond(transport, request)
+        return await respond(pool, request)
 
     async def resolve(host: str, port: int = 80) -> list[str]:
         if private and host == "cdn.example.com":
@@ -718,7 +744,7 @@ def test_redirect_destinations_are_revalidated_before_cache_hit(
             )
         return ["8.8.8.8"]
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", origin)
+    monkeypatch.setattr(httpcore.AsyncConnectionPool, "handle_async_request", origin)
     monkeypatch.setattr("wishenka.items.fetcher.resolve_and_validate_host", resolve)
     monkeypatch.setattr("wishenka.items.ssrf.resolve_and_validate_host", resolve)
     url = "https://shop.example.com/redirected"

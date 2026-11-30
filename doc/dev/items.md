@@ -90,7 +90,7 @@ The `wishenka.items` package and its integration with `wishenka.wishlists` imple
      - Scheme allowlist: defaults to `http` and `https`, configurable via `ssrf_allowed_schemes` (`WISHENKA_SSRF_ALLOWED_SCHEMES`) within `SUPPORTED_SSRF_SCHEMES = {"http", "https"}`; `file://`, `gopher://`, `ftp://`, etc. fail fast on startup or are rejected before network I/O.
      - IP boundary enforcement: unconditionally blocks IPv4/IPv6 private ranges (RFC 1918), loopbacks (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), cloud metadata endpoints (`169.254.169.254`), CGNAT (`100.64.0.0/10`), multicast, broadcast, reserved/unspecified addresses, and IPv6-mapped IPv4 representations (`::ffff:127.0.0.1`), plus configurable CIDR blocks via `ssrf_forbidden_cidrs` (`WISHENKA_SSRF_FORBIDDEN_CIDRS`, 20 default CIDRs).
      - Non-blocking asynchronous DNS resolution via `asyncio.get_running_loop().getaddrinfo` with validation across all returned IP addresses, backed by a bounded in-memory TTL/LRU DNS cache ([`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L298-L361), default 60s TTL / 512 entries) that re-validates cached IPs against the caller's active `forbidden_networks` on every hit, and per-event-loop single-flight coalescing keyed by normalized `(host, port)` and active CIDR networks (`WISHENKA-94`, `WISHENKA-93`).
-     - Custom transport [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L750-L867) and [`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L623-L747) that inspect every outbound request and every intermediate redirect hop under the active `SSRFPolicy` (`_active_policy_var`), pin validated IPs in a task-scoped `ContextVar` (`_pinned_ips_var`), redact URL userinfo credentials before logging ([`redact_url_credentials`](file:///home/src/wishenka/items/ssrf.py#L107-L115)), and connect directly to the pinned IP without re-querying DNS (eliminating DNS rebinding TOCTOU).
+     - Custom transport [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L819-L995) and [`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L624-L748) that inspect every outbound request and every intermediate redirect hop under the active `SSRFPolicy` (`_active_policy_var`), pin validated IPs in a task-scoped `ContextVar` (`_pinned_ips_var`), redact URL userinfo credentials before logging ([`redact_url_credentials`](file:///home/src/wishenka/items/ssrf.py#L108-L116)), and connect directly to the pinned IP without re-querying DNS (eliminating DNS rebinding TOCTOU).
 4. **DoS & Payload Size Limiting (Configurable, 2 MB Default Ceiling)**:
    - Enforces a configurable response size ceiling (`ssrf_max_response_bytes` / `WISHENKA_SSRF_MAX_RESPONSE_BYTES`, defaulting to 2 MB / `2,097,152` bytes, or per-service `max_bytes` override) on all upstream responses:
      - Fast-fail early rejection on `Content-Length > self.max_bytes` before downloading response bytes.
@@ -220,7 +220,7 @@ Provides policy resolution from application settings, credential redaction, non-
   - Covered by [`tests/test_dns_cache.py`](file:///home/src/tests/test_dns_cache.py) and [`tests/test_ssrf_configurable_settings.py`](file:///home/src/tests/test_ssrf_configurable_settings.py).
 - [`_pinned_ips_var`](file:///home/src/wishenka/items/ssrf.py#L617-L620):
   - `ContextVar[dict[tuple[str, int], list[str]] | None]` that isolates validated IP lists per async task keyed by `(clean_host, port)` across concurrent requests.
-- [`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L623-L747):
+- [`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L624-L748):
   - Subclass of `httpcore.AsyncNetworkBackend` wrapping the connection pool's inner network backend and holding an optional pinned `policy: SSRFPolicy | None`.
   - `connect_tcp`: reads pinned IPs for `(host.strip("[]"), port)` from `_pinned_ips_var`; on pinned-cache miss, resolves `active_policy = resolve_ssrf_policy(policy=self._policy)`, logs `ssrf_pinned_cache_miss` (`DEBUG` with `policy_source` `"pinned"`/`"ambient"` and `forbidden_cidr_count`), and calls `resolve_and_validate_host(clean_host, port)` inside `with _use_ssrf_policy(active_policy):`. Deduplicates IPs and tries each numeric IP sequentially via `self._inner.connect_tcp(host=ip, ...)` without ever passing the raw hostname to the underlying socket backend. Raises `httpcore.ConnectError` if the validated IP list is empty or all pinned attempts fail.
   - Offline backend regression tests in `tests/test_ssrf_dns_rebinding.py` check that failed DNS
@@ -234,12 +234,15 @@ Provides policy resolution from application settings, credential redaction, non-
     ```
   - `connect_unix_socket`: blocks Unix domain socket connections with `SSRFBlockedError(..., reason="uds")`.
   - `sleep`: delegates to `self._inner.sleep`.
-- [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L750-L867):
-  - Subclass of `httpx.AsyncHTTPTransport` accepting optional keyword-only `policy: SSRFPolicy | None = None` or `settings: Settings | None = None` (mutually exclusive; specifying either pins `self._policy` and emits `ssrf_policy_configured` at `DEBUG`, whereas zero-arg construction validates ambient `get_default_ssrf_policy()` at init if `_active_policy_var` is unset so invalid `WISHENKA_SSRF_*` env vars fail fast, while keeping `self._policy = None` to follow `_active_policy_var` or runtime env changes).
-  - Installs `SSRFSafeNetworkBackend(backend, policy=self._policy)` into the expected connection pool. Unknown pool or backend layouts fail closed; dispatch also checks that the pinned backend has not been replaced (`reason="unsafe_backend"`).
-  - Overrides `handle_async_request(request)` to intercept the initial request and every subsequent HTTP redirect hop (`301`, `302`, `303`, `307`, `308`).
-  - Rejects URL credentials and `Authorization` headers (`log_ssrf_credentials_blocked`, `reason="credentials"`), resolves `active_policy = resolve_ssrf_policy(policy=self._policy)`, validates `request.url.scheme` against `active_policy.allowed_schemes` (logging credential-redacted `url` via `log_ssrf_invalid_scheme` and raising [`InvalidUrlSchemeError`](file:///home/src/wishenka/items/exceptions.py#L43)), rejects missing hosts (`SSRFError`), resolves and validates the destination under `with _use_ssrf_policy(active_policy):`, and pins the validated IPs in `_pinned_ips_var` inside a `try ... finally: _pinned_ips_var.reset(token)` block around `super().handle_async_request(request)` without rewriting `request.url` (preserving the `Host` header, TLS SNI `server_hostname`, relative redirect resolution, and `response.url`).
-  - Covered by [`tests/test_ssrf_dns_rebinding.py`](file:///home/src/tests/test_ssrf_dns_rebinding.py) and [`tests/test_ssrf_configurable_settings.py`](file:///home/src/tests/test_ssrf_configurable_settings.py) (pinned-IP connection, redirect-hop pinning, Host/TLS SNI preservation, IPv6 pinning, multi-IP failover, concurrent `ContextVar` isolation, defense-in-depth fallback, configurable schemes/CIDRs, and UDS blocking).
+- [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L819-L995):
+  - Subclass of `httpx.AsyncBaseTransport` (not `httpx.AsyncHTTPTransport`) that composes `httpcore.AsyncConnectionPool` via public constructor parameters (`ssl_context` from `httpx.create_ssl_context`, `max_connections`, `max_keepalive_connections`, `keepalive_expiry`, `http1`, `http2`, `local_address`, `retries`, `socket_options`, and `network_backend=SSRFSafeNetworkBackend(...)`).
+  - Accepts optional keyword-only `policy: SSRFPolicy | None = None`, `settings: Settings | None = None` (mutually exclusive; specifying either pins `self._policy` and emits `ssrf_policy_configured` at `DEBUG`, whereas zero-arg construction validates ambient `get_default_ssrf_policy()` at init if `_active_policy_var` is unset so invalid `WISHENKA_SSRF_*` env vars fail fast while keeping `self._policy = None`), and `inner_backend: httpcore.AsyncNetworkBackend | None = None` (defaulting to `httpcore.AnyIOBackend()`).
+  - Fails closed (`RuntimeError` and `WARNING` log `ssrf_transport_rejected` with `reason="proxy"` or `"uds"`) if `proxy` or `uds` is passed as non-`None`. Exposes a read-only `network_backend` property returning the installed `SSRFSafeNetworkBackend`.
+  - Implements `handle_async_request(request)` to intercept the initial request and every subsequent HTTP redirect hop (`301`, `302`, `303`, `307`, `308`):
+    - Rejects URL credentials and `Authorization` headers (`log_ssrf_credentials_blocked`, `reason="credentials"`), resolves `active_policy = resolve_ssrf_policy(policy=self._policy)`, validates `request.url.scheme` against `active_policy.allowed_schemes` (logging credential-redacted `url` via `log_ssrf_invalid_scheme` and raising [`InvalidUrlSchemeError`](file:///home/src/wishenka/items/exceptions.py#L43)), rejects missing hosts (`SSRFError`), resolves and validates the destination under `with _use_ssrf_policy(active_policy):`, and pins the validated IPs in `_pinned_ips_var` inside a `try ... finally: _pinned_ips_var.reset(token)` block.
+    - Translates `httpx.Request` to `httpcore.Request` and dispatches to `self._pool.handle_async_request(core_request)` inside `_map_httpcore_exceptions()`, returning `httpx.Response` with `_AsyncResponseStream(httpx.AsyncByteStream)` without rewriting `request.url` (preserving the `Host` header, TLS SNI `server_hostname`, relative redirect resolution, and `response.url`).
+  - Implements `aclose()` to close `self._pool.aclose()` and emit `ssrf_transport_closed` at `DEBUG`.
+  - Covered by [`tests/test_ssrf_supported_integration.py`](file:///home/src/tests/test_ssrf_supported_integration.py), [`tests/test_ssrf_dns_rebinding.py`](file:///home/src/tests/test_ssrf_dns_rebinding.py), and [`tests/test_ssrf_configurable_settings.py`](file:///home/src/tests/test_ssrf_configurable_settings.py) (public API composition, pinned-IP connection, redirect-hop pinning, Host/TLS SNI preservation, IPv6 pinning, multi-IP failover, concurrent `ContextVar` isolation, defense-in-depth fallback, configurable schemes/CIDRs, `aclose()` lifecycle, and UDS/proxy blocking).
 
 ### 4. Safe HTML Fetcher [`UrlMetadataService`](file:///home/src/wishenka/items/fetcher.py#L279-L518)
 
@@ -538,14 +541,35 @@ are cached in-memory via [`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L2
 (`DEFAULT_DNS_CACHE_TTL_SECONDS = 60.0`, `DEFAULT_DNS_CACHE_CAPACITY = 512`) with per-event-loop
 single-flight coalescing ([WISHENKA-94](https://pypost.atlassian.net/browse/WISHENKA-94)) and
 cache-hit CIDR revalidation, while outbound connections via
-[`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L750-L867) and
-[`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L623-L747) pin validated IP
+[`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L819-L995) and
+[`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L624-L748) pin validated IP
 addresses per request and redirect hop to prevent DNS rebinding (TOCTOU;
-[WISHENKA-92](https://pypost.atlassian.net/browse/WISHENKA-92)). Route selection uses the public
-HTTPX transport interface. Connection pinning still uses private HTTPX/httpcore pool internals;
-unexpected layouts fail closed. HTTPX is constrained to `>=0.28.0,<0.29`; review both HTTPX and
-httpcore upgrades before deployment. Replacing that connection-layer hook is tracked in
-[WISHENKA-284](https://pypost.atlassian.net/browse/WISHENKA-284).
+[WISHENKA-92](https://pypost.atlassian.net/browse/WISHENKA-92)). Both route selection and
+connection-layer IP pinning use supported public APIs (`httpx.AsyncBaseTransport` and
+`httpcore.AsyncConnectionPool(network_backend=...)`, implemented in
+[WISHENKA-284](https://pypost.atlassian.net/browse/WISHENKA-284)).
+
+#### Supported HTTPX / `httpcore` Dependency Matrix and Pre-Deployment Verification
+
+`pyproject.toml` pins explicit upper and lower bounds for the outbound preview HTTP stack:
+
+| Package    | Supported Range (`pyproject.toml`) | Verified Version | Public API Surface Used |
+| ---------- | ---------------------------------- | ---------------- | ----------------------- |
+| `httpx`    | `>=0.28.0,<0.29`                   | `0.28.1`         | `AsyncBaseTransport`, `AsyncByteStream`, `create_ssl_context`, `Limits`, `Request`, `Response`, exception hierarchy |
+| `httpcore` | `>=1.0.0,<2.0.0`                   | `1.0.9`          | `AsyncConnectionPool(..., network_backend=...)`, `AsyncNetworkBackend`, `AnyIOBackend`, `Request`, `URL`, exception hierarchy (`_HTTPCORE_EXC_MAP`) |
+
+**Pre-deployment dependency-change gate:** Before deploying any `httpx` or `httpcore` version
+bump or lockfile update, run the compatibility-matrix and SSRF integration suite:
+
+```bash
+make test PYTEST_JOBS=0 PYTEST_ARGS='tests/test_ssrf_supported_integration.py tests/test_ssrf_dns_rebinding.py tests/test_ssrf_configurable_settings.py tests/test_preview_resource_reuse.py tests/test_preview_supported_routes.py'
+```
+
+`tests/test_ssrf_supported_integration.py` verifies installed `httpx`/`httpcore` bounds, public
+parameter signatures on `httpcore.AsyncConnectionPool.__init__` and `httpx.create_ssl_context`,
+`AsyncBaseTransport` / `AnyIOBackend` contracts, `_HTTPCORE_EXC_MAP` coverage, pinned-IP TCP +
+TLS SNI + `safe_direct_route` + `aclose()` lifecycle, and structured rejection/mapping/close
+observability events. Also run `make check` before merging or deploying dependency updates.
 
 `tests/test_preview_resource_reuse.py` covers cache eligibility and expiry, isolation, lifecycle,
 redirect validation, and connection reuse with a local HTTP server. Run it through the repository
@@ -753,7 +777,7 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
   - `CassetteMode.REPLAY` (`"replay"`, default): offline playback; a missing interaction logs
     `cassette_miss` and raises `CassetteMissError`. It does not seed the shared DNS cache. The
     CLI `--verify` uses a private fixture-only preview fetcher, so verification needs no DNS.
-  - `CassetteMode.RECORD` (`"record"`): Replays existing interactions on hit; on miss, dispatches the request through `inner_transport` (defaulting to [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L750-L867)), sanitizes the interaction, appends it to the cassette, and saves the YAML file.
+  - `CassetteMode.RECORD` (`"record"`): Replays existing interactions on hit; on miss, dispatches the request through `inner_transport` (defaulting to [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L819-L995)), sanitizes the interaction, appends it to the cassette, and saves the YAML file.
   - `CassetteMode.REFRESH` (`"refresh"`): Always fetches fresh responses through `inner_transport`, sanitizes request and response data, replaces matching interactions in the cassette, and saves the YAML file.
   - Mode resolution checks the explicit `mode` parameter first and falls back to the `WISHENKA_CASSETTE_MODE` environment variable (defaulting to `"replay"`).
 - **Data Models & VCR YAML Schema**:
@@ -1503,7 +1527,7 @@ Configurable SSRF defaults and validation live in [`wishenka/config.py`](file://
   - `ssrf_max_response_bytes` (`WISHENKA_SSRF_MAX_RESPONSE_BYTES`): `int = Field(default=DEFAULT_SSRF_MAX_RESPONSE_BYTES, ge=1)`. Pre-validator `_validate_ssrf_max_response_bytes` rejects `bool` and `float` before Pydantic `int` parsing, failing fast with `pydantic.ValidationError` on `0`, negative values, blanks, or non-integer strings.
   - `ssrf_allowed_schemes` (`WISHENKA_SSRF_ALLOWED_SCHEMES`): `Annotated[tuple[str, ...], NoDecode] = DEFAULT_SSRF_ALLOWED_SCHEMES`. Suppressing `pydantic-settings` auto-JSON decoding with `NoDecode` allows [`_parse_env_string_tuple`](file:///home/src/wishenka/config.py#L38-L65) to accept **both** JSON arrays (`'["https"]'`) and comma-separated strings (`'https'`, `'http, https'`), as well as Python string iterables. Validator [`_validate_ssrf_allowed_schemes`](file:///home/src/wishenka/config.py#L143-L163) rejects blank strings, empty comma segments (e.g. `"http, "`), internal whitespace, `"/"`, `":"`, non-strings, empty sequences (`()` / `'[]'`), and schemes outside `SUPPORTED_SSRF_SCHEMES = frozenset({"http", "https"})`, normalizing to lowercase and deduplicating in order.
   - `ssrf_forbidden_cidrs` (`WISHENKA_SSRF_FORBIDDEN_CIDRS`): `Annotated[tuple[str, ...], NoDecode] = DEFAULT_SSRF_FORBIDDEN_CIDRS`. Accepts **both** JSON arrays (`'["93.184.216.0/24"]'`) and comma-separated strings (`'93.184.216.0/24, 2001:db8::/32'`), plus Python string iterables. Validator [`_validate_ssrf_forbidden_cidrs`](file:///home/src/wishenka/config.py#L165-L183) rejects blank strings (`""`, `"   "`), empty comma segments (`"10.0.0.0/8, "`), entries containing whitespace, non-strings, and invalid CIDR syntax (`ipaddress.ip_network(item, strict=False)`), canonicalizing via `str(network)` and deduplicating in order. Empty sequences (`()` / `'[]'`) are accepted and represent zero additional configured CIDRs; baseline IP safety invariants in `is_ip_safe` remain unconditional.
-- **Propagation**: `Settings` compiles to [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L45-L72) and flows through [`create_app`](file:///home/src/wishenka/web/app.py#L185-L193), [`preview_item_input`](file:///home/src/wishenka/web/routes/items_ui.py#L479-L481) fallback, [`wishenka.bot.__main__.run()`](file:///home/src/wishenka/bot/__main__.py#L85), [`safe_direct_route`](file:///home/src/wishenka/items/fetcher.py#L217-L231), [`validate_url`](file:///home/src/wishenka/items/fetcher.py#L69-L98), [`UrlMetadataService`](file:///home/src/wishenka/items/fetcher.py#L279-L518), [`ItemPreviewService`](file:///home/src/wishenka/items/service.py#L67-L508), and [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L750-L867). Zero-argument callers resolve the ambient `get_default_ssrf_policy()` (cached per env/`.env` snapshot) or active `_active_policy_var`. `wishenka/config.py` imports no internal `wishenka.*` modules and emits no logs, keeping startup validation fail-fast and dependency-cycle free.
+- **Propagation**: `Settings` compiles to [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L45-L72) and flows through [`create_app`](file:///home/src/wishenka/web/app.py#L185-L193), [`preview_item_input`](file:///home/src/wishenka/web/routes/items_ui.py#L479-L481) fallback, [`wishenka.bot.__main__.run()`](file:///home/src/wishenka/bot/__main__.py#L85), [`safe_direct_route`](file:///home/src/wishenka/items/fetcher.py#L217-L231), [`validate_url`](file:///home/src/wishenka/items/fetcher.py#L69-L98), [`UrlMetadataService`](file:///home/src/wishenka/items/fetcher.py#L279-L518), [`ItemPreviewService`](file:///home/src/wishenka/items/service.py#L67-L508), and [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L819-L995). Zero-argument callers resolve the ambient `get_default_ssrf_policy()` (cached per env/`.env` snapshot) or active `_active_policy_var`. `wishenka/config.py` imports no internal `wishenka.*` modules and emits no logs, keeping startup validation fail-fast and dependency-cycle free.
 
 | Setting / Env Var / Constant | Default Value | Description |
 | --- | --- | --- |
@@ -1612,7 +1636,10 @@ All events are logged via structured extra dictionaries under logger names `"wis
 | `item_preview_http_error` | `WARNING` | `status_code`, `url_domain`, `duration_ms`, `fallback_reason="http_error"` | Upstream HTTP $\ge 400$ error handled safely. |
 | `item_preview_network_error` | `WARNING` | `url_domain`, `duration_ms`, `fallback_reason="http_error"` | Network transport error handled safely. |
 | `item_metadata_parsing_error` | `ERROR` | `url_domain`, `duration_ms`, `fallback_reason="http_error"` | Unexpected HTML parsing failure during extraction. |
-| `ssrf_blocked` | `WARNING` | `host`, `ip`, `reason`, `forbidden_cidr_count`, `cache_revalidation`, `url`, `scheme`, `allowed_schemes`, `path` (variant-dependent) | Low-level SSRF rejection on `validate_url`, redirect hook, DNS lookup, `DNSCache` revalidation (`cache_revalidation=True`), or transport (`reason`: `"forbidden_ip"`, `"credentials"`, `"invalid_scheme"`, `"uds"`, `"unsafe_backend"`, `"missing_host"`). Credential-redacted `url` is included for `"invalid_scheme"`/`"missing_host"`; `"credentials"` logs `host` only. |
+| `ssrf_blocked` | `WARNING` | `host`, `ip`, `reason`, `forbidden_cidr_count`, `cache_revalidation`, `url`, `scheme`, `allowed_schemes`, `path` (variant-dependent) | Low-level SSRF rejection on `validate_url`, redirect hook, DNS lookup, `DNSCache` revalidation (`cache_revalidation=True`), or transport (`reason`: `"forbidden_ip"`, `"credentials"`, `"invalid_scheme"`, `"uds"`, `"missing_host"`). Credential-redacted `url` is included for `"invalid_scheme"`/`"missing_host"`; `"credentials"` logs `host` only. |
+| `ssrf_transport_rejected` | `WARNING` | `reason` (`"proxy"` / `"uds"`) | `SSRFSafeTransport.__init__` rejected an unsupported `proxy` or `uds` configuration (fail closed, without logging URL credentials). |
+| `ssrf_httpcore_exception_mapped` | `DEBUG` | `source_exception`, `mapped_exception` | `_map_httpcore_exceptions` translated a public `httpcore` transport/protocol/timeout exception to its `httpx` equivalent. |
+| `ssrf_transport_closed` | `DEBUG` | — | `SSRFSafeTransport.aclose()` closed the underlying `httpcore.AsyncConnectionPool`. |
 | `payload_size_violation` | `WARNING` | `url`, `content_length` or `streamed_bytes`, `max_allowed`, `reason` | `Content-Length` (`"content_length_exceeded"`) or streaming chunks (`"stream_chunk_overflow"`) exceed configured `self.max_bytes` (credential-redacted `url`). |
 | `fetch_and_extract_fallback` | `WARNING` | `url`, `error` | `UrlMetadataService.fetch_and_extract` caught fetch/parse failure and returned fallback `ExtractedMetadata` (credential-redacted `url`). |
 | `dns_cache_hit` | `DEBUG` | `host`, `port`, `ip_count`, `forbidden_cidr_count` | Unexpired SSRF-validated IP list returned from `DNSCache` after active-policy CIDR revalidation. |

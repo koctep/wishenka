@@ -602,7 +602,7 @@ async def test_ssrf_safe_transport_enforces_configured_schemes_cidrs_and_baselin
 
     loop = asyncio.get_running_loop()
     monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
-    monkeypatch.setattr("httpcore._backends.auto.AutoBackend.connect_tcp", fake_connect_tcp)
+    monkeypatch.setattr("httpcore.AnyIOBackend.connect_tcp", fake_connect_tcp)
 
     https_only = _new_settings(
         ssrf_allowed_schemes=("https",),
@@ -618,7 +618,7 @@ async def test_ssrf_safe_transport_enforces_configured_schemes_cidrs_and_baselin
             )
         # Defense-in-depth on backend pinned-cache miss must enforce the transport's policy.
         with pytest.raises(SSRFBlockedError):
-            await transport._pool._network_backend.connect_tcp("93.184.216.34", 443)
+            await transport.network_backend.connect_tcp("93.184.216.34", 443)
         assert connect_calls == []
 
         response = await transport.handle_async_request(
@@ -656,7 +656,7 @@ async def test_ssrf_safe_transport_enforces_configured_schemes_cidrs_and_baselin
                 httpx.Request("GET", "http://127.0.0.1/")
             )
         with pytest.raises(SSRFBlockedError):
-            await empty_cidr_transport._pool._network_backend.connect_tcp("169.254.169.254", 80)
+            await empty_cidr_transport.network_backend.connect_tcp("169.254.169.254", 80)
     finally:
         await empty_cidr_transport.aclose()
 
@@ -848,7 +848,7 @@ async def test_item_preview_service_zero_arg_honors_env_overrides(
         return _FakeAsyncNetworkStream(_http_response("200 OK", b"<html><title>Ok</title></html>"))
 
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
-    monkeypatch.setattr("httpcore._backends.auto.AutoBackend.connect_tcp", fake_connect_tcp)
+    monkeypatch.setattr("httpcore.AnyIOBackend.connect_tcp", fake_connect_tcp)
     monkeypatch.setenv("WISHENKA_SSRF_MAX_RESPONSE_BYTES", "100")
     monkeypatch.setenv("WISHENKA_SSRF_ALLOWED_SCHEMES", "https")
     monkeypatch.setenv("WISHENKA_SSRF_FORBIDDEN_CIDRS", "93.184.216.0/24")
@@ -917,35 +917,43 @@ async def test_item_preview_service_preview_cache_revalidates_against_active_pol
         return _make_addrinfo(ip, int(port))
 
     async def fake_handle_async_request(
-        transport: httpx.AsyncHTTPTransport, request: httpx.Request
-    ) -> httpx.Response:
-        url = str(request.url)
+        pool: httpcore.AsyncConnectionPool, request: httpcore.Request
+    ) -> httpcore.Response:
+        scheme = request.url.scheme.decode("ascii")
+        host = request.url.host.decode("ascii")
+        target = request.url.target.decode("ascii")
+        url = f"{scheme}://{host}{target}"
         dispatched.append(url)
         if url == "http://shop.example.com/cached":
-            return httpx.Response(
+            return httpcore.Response(
                 200,
-                headers={"Cache-Control": "public, max-age=300"},
-                text="<title>Cached HTTP</title>",
-                request=request,
+                headers=[
+                    (b"cache-control", b"public, max-age=300"),
+                    (b"content-type", b"text/html; charset=utf-8"),
+                ],
+                content=b"<title>Cached HTTP</title>",
             )
         if url == "https://shop.example.com/redirect":
-            return httpx.Response(
+            return httpcore.Response(
                 302,
-                headers={
-                    "Location": "https://cdn.example.com/final",
-                    "Cache-Control": "public, max-age=300",
-                },
-                request=request,
+                headers=[
+                    (b"location", b"https://cdn.example.com/final"),
+                    (b"cache-control", b"public, max-age=300"),
+                ],
             )
-        return httpx.Response(
+        return httpcore.Response(
             200,
-            headers={"Cache-Control": "public, max-age=300"},
-            text="<title>Cached Redirect</title>",
-            request=request,
+            headers=[
+                (b"cache-control", b"public, max-age=300"),
+                (b"content-type", b"text/html; charset=utf-8"),
+            ],
+            content=b"<title>Cached Redirect</title>",
         )
 
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fake_handle_async_request)
+    monkeypatch.setattr(
+        httpcore.AsyncConnectionPool, "handle_async_request", fake_handle_async_request
+    )
 
     cache = PreviewCache()
     service_cls: Any = ItemPreviewService
@@ -1022,7 +1030,7 @@ def test_create_app_wires_settings_into_preview_and_items_ui_fallback(
         return _FakeAsyncNetworkStream(_http_response("200 OK", body))
 
     monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", fake_base_getaddrinfo)
-    monkeypatch.setattr("httpcore._backends.auto.AutoBackend.connect_tcp", fake_connect_tcp)
+    monkeypatch.setattr("httpcore.AnyIOBackend.connect_tcp", fake_connect_tcp)
 
     settings = _new_settings(
         database_url=f"sqlite+aiosqlite:///{tmp_path / 'ssrf_app.db'}",
@@ -1378,7 +1386,7 @@ async def test_ssrf_dns_cache_and_preview_cache_revalidation_observability(
             caplog.at_level(logging.DEBUG, logger="wishenka.items"),
             pytest.raises(SSRFBlockedError),
         ):
-            await transport._pool._network_backend.connect_tcp("93.184.216.34", 443)
+            await transport.network_backend.connect_tcp("93.184.216.34", 443)
     finally:
         await transport.aclose()
 
@@ -1390,16 +1398,20 @@ async def test_ssrf_dns_cache_and_preview_cache_revalidation_observability(
 
     # PreviewCache revalidation eviction emits DEBUG eviction + WARNING SSRF events.
     async def fake_handle_async_request(
-        transport_self: httpx.AsyncHTTPTransport, request: httpx.Request
-    ) -> httpx.Response:
-        return httpx.Response(
+        pool: httpcore.AsyncConnectionPool, request: httpcore.Request
+    ) -> httpcore.Response:
+        return httpcore.Response(
             200,
-            headers={"Cache-Control": "public, max-age=300"},
-            text="<title>Cached Public</title>",
-            request=request,
+            headers=[
+                (b"cache-control", b"public, max-age=300"),
+                (b"content-type", b"text/html; charset=utf-8"),
+            ],
+            content=b"<title>Cached Public</title>",
         )
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fake_handle_async_request)
+    monkeypatch.setattr(
+        httpcore.AsyncConnectionPool, "handle_async_request", fake_handle_async_request
+    )
     cache = PreviewCache()
     permissive = ItemPreviewService(cache=cache, settings=_new_settings())
     seeded = await permissive.fetch_preview("https://cached-obs.example.com/item")

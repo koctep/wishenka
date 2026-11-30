@@ -24,6 +24,7 @@ dependencies = [
     "pydantic>=2.10.0",
     "pydantic-settings>=2.6.0",
     "httpx>=0.28.0,<0.29",
+    "httpcore>=1.0.0,<2.0.0",
     "beautifulsoup4>=4.12.3",
 ]
 

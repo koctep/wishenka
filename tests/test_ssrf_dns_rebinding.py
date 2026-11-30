@@ -103,29 +103,23 @@ async def test_backend_deduplicates_pinned_ips_in_order(caplog: pytest.LogCaptur
     assert len(records) == 1 and records[0].__dict__["attempted_count"] == 2
 
 
-def test_transport_rejects_unexpected_pool(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An unsupported HTTPX pool must never produce an unpinned transport."""
-
-    def init_with_unknown_pool(self: httpx.AsyncHTTPTransport, *args: Any, **kwargs: Any) -> None:
-        self._pool = object()  # type: ignore[assignment]
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__init__", init_with_unknown_pool)
+def test_transport_rejects_unsupported_proxy_uds_and_invalid_backend() -> None:
+    """Unsupported proxy/uds or invalid inner_backend must fail closed at construction."""
     with pytest.raises(RuntimeError, match="SSRF-safe"):
-        SSRFSafeTransport()
+        SSRFSafeTransport(proxy="http://8.8.8.8:8080")
+    with pytest.raises(RuntimeError, match="SSRF-safe"):
+        SSRFSafeTransport(uds="/var/run/docker.sock")
+    with pytest.raises(TypeError, match="AsyncNetworkBackend"):
+        SSRFSafeTransport(inner_backend=object())  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
-async def test_transport_rejects_replaced_backend_before_dispatch() -> None:
-    """Removing the installed backend after construction fails closed."""
+async def test_transport_installs_safe_network_backend_without_private_hooks() -> None:
+    """SSRFSafeTransport exposes SSRFSafeNetworkBackend via public property and closes cleanly."""
     transport = SSRFSafeTransport()
-    original_backend = transport._pool._network_backend
-    assert isinstance(original_backend, SSRFSafeNetworkBackend)
     try:
-        transport._pool._network_backend = original_backend._inner
-        with pytest.raises(SSRFBlockedError, match="backend unavailable"):
-            await transport.handle_async_request(httpx.Request("GET", "https://example.com"))
+        assert isinstance(transport.network_backend, SSRFSafeNetworkBackend)
     finally:
-        transport._pool._network_backend = original_backend
         await transport.aclose()
 
 
@@ -229,7 +223,7 @@ class TestSSRFZeroToctouIpPinning:
         try:
             with (
                 patch.object(loop, "getaddrinfo", side_effect=fake_getaddrinfo),
-                patch("httpcore._backends.auto.AutoBackend.connect_tcp", fake_connect_tcp),
+                patch("httpcore.AnyIOBackend.connect_tcp", fake_connect_tcp),
             ):
                 response = await transport.handle_async_request(
                     httpx.Request("GET", "https://rebind.example/item")
@@ -279,7 +273,7 @@ class TestSSRFZeroToctouIpPinning:
         async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
             with (
                 patch.object(loop, "getaddrinfo", side_effect=fake_getaddrinfo),
-                patch("httpcore._backends.auto.AutoBackend.connect_tcp", fake_connect_tcp),
+                patch("httpcore.AnyIOBackend.connect_tcp", fake_connect_tcp),
             ):
                 response = await client.get("https://shop.example/start")
 
@@ -318,7 +312,7 @@ class TestSSRFZeroToctouIpPinning:
         async with httpx.AsyncClient(transport=transport) as client:
             with (
                 patch.object(loop, "getaddrinfo", side_effect=fake_getaddrinfo),
-                patch("httpcore._backends.auto.AutoBackend.connect_tcp", fake_connect_tcp),
+                patch("httpcore.AnyIOBackend.connect_tcp", fake_connect_tcp),
             ):
                 response = await client.get("https://shop.example/item")
 
@@ -368,7 +362,7 @@ class TestSSRFZeroToctouIpPinning:
 
         with (
             patch.object(loop, "getaddrinfo", side_effect=fake_getaddrinfo_public),
-            patch("httpcore._backends.auto.AutoBackend.connect_tcp", fake_connect_tcp_tls_fail),
+            patch("httpcore.AnyIOBackend.connect_tcp", fake_connect_tcp_tls_fail),
         ):
             result_tls = await service.fetch_and_extract("https://shop.example/item")
 
@@ -405,7 +399,7 @@ class TestSSRFZeroToctouIpPinning:
         async with httpx.AsyncClient(transport=transport) as client:
             with (
                 patch.object(loop, "getaddrinfo", side_effect=fake_getaddrinfo),
-                patch("httpcore._backends.auto.AutoBackend.connect_tcp", fake_connect_tcp),
+                patch("httpcore.AnyIOBackend.connect_tcp", fake_connect_tcp),
             ):
                 resp_domain = await client.get("https://ipv6.example/item")
                 resp_literal = await client.get(f"http://[{ipv6_addr}]:8080/direct")
@@ -450,7 +444,7 @@ class TestSSRFZeroToctouIpPinning:
         async with httpx.AsyncClient(transport=transport) as client:
             with (
                 patch.object(loop, "getaddrinfo", side_effect=fake_getaddrinfo),
-                patch("httpcore._backends.auto.AutoBackend.connect_tcp", fake_connect_tcp),
+                patch("httpcore.AnyIOBackend.connect_tcp", fake_connect_tcp),
             ):
                 response = await client.get("https://dualstack.example/item")
 
@@ -493,7 +487,7 @@ class TestSSRFZeroToctouIpPinning:
         async with httpx.AsyncClient(transport=transport) as client:
             with (
                 patch.object(loop, "getaddrinfo", side_effect=fake_getaddrinfo),
-                patch("httpcore._backends.auto.AutoBackend.connect_tcp", fake_connect_tcp),
+                patch("httpcore.AnyIOBackend.connect_tcp", fake_connect_tcp),
             ):
                 resp_a, resp_b = await asyncio.gather(
                     client.get("https://alpha.example/1"),
@@ -512,7 +506,7 @@ class TestSSRFZeroToctouIpPinning:
         """Backend blocks Unix domain sockets and validates IPs even if called directly."""
         transport = SSRFSafeTransport()
         try:
-            backend = transport._pool._network_backend
+            backend = transport.network_backend
             with pytest.raises(SSRFBlockedError):
                 await backend.connect_unix_socket("/var/run/docker.sock")
             with pytest.raises(SSRFBlockedError):
