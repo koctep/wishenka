@@ -27,15 +27,19 @@ deps: venv ## Установить зависимости проекта и ин
 	@$(PIP) install -e ".[dev]"
 
 .PHONY: deps-browser
-deps-browser: ## Подготовить Chromium/Chrome для browser UI-тестов (Debian: apt, иначе проверка)
+deps-browser: ## Подготовить Chromium/Chrome для browser UI-тестов (apt при root/sudo -n, иначе user-cache)
 	@test -x $(PYTHON) || { echo "Нет $(PYTHON): сначала выполните 'make venv' или 'make deps'"; exit 1; }
 	@$(PYTHON) -m tests.browser_support; rc=$$?; \
-	if [ $$rc -eq 2 ] && [ -z "$$WISHENKA_CHROMIUM_BIN" ] \
-	  && [ "$$(. /etc/os-release 2>/dev/null; echo $$ID)" = debian ] \
-	  && command -v apt-get >/dev/null 2>&1; then \
-	  SUDO=""; [ "$$(id -u)" -eq 0 ] || SUDO=sudo; \
-	  $$SUDO apt-get update && $$SUDO apt-get install -y chromium \
-	  && $(PYTHON) -m tests.browser_support; \
+	if [ $$rc -eq 2 ] && [ -z "$$WISHENKA_CHROMIUM_BIN" ]; then \
+	  if [ "$$(. /etc/os-release 2>/dev/null; echo $$ID)" = debian ] \
+	    && command -v apt-get >/dev/null 2>&1 \
+	    && { [ "$$(id -u)" -eq 0 ] || sudo -n true >/dev/null 2>&1; }; then \
+	    SUDO=""; [ "$$(id -u)" -eq 0 ] || SUDO=sudo; \
+	    $$SUDO apt-get update && $$SUDO apt-get install -y chromium \
+	    && $(PYTHON) -m tests.browser_support; \
+	  else \
+	    $(PYTHON) -m tests.browser_provision && $(PYTHON) -m tests.browser_support; \
+	  fi; \
 	else exit $$rc; fi
 
 .PHONY: build

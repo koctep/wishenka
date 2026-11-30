@@ -28,15 +28,20 @@
 | Компонент | Назначение |
 | --- | --- |
 | `tests/browser_support.py` | Единственное место, которое знает, как найти и проверить браузер. Только стандартная библиотека. Используется фикстурой и CLI. |
+| `tests/browser_provision.py` | Non-root установщик Chrome for Testing (CfT) в пользовательский управляемый кэш (`python -m tests.browser_provision`). Только стандартная библиотека. |
 | `tests/conftest.py` | Сессионная фикстура `chromium_executable`: вызывает `check_chromium(os.environ)` и превращает результат в путь, `pytest.skip` или `pytest.fail`. |
 | `python -m tests.browser_support` | CLI для `make deps-browser`. Строгий режим: `WISHENKA_SKIP_BROWSER_TESTS` не учитывает. |
-| `Makefile`, цель `deps-browser` | Печатает найденный браузер; на Debian без браузера ставит пакет `chromium`. |
+| `Makefile`, цель `deps-browser` | Печатает найденный браузер; при отсутствии кандидатов (`rc=2`) на Debian с root/`sudo -n` ставит `chromium` через `apt-get`, иначе вызывает `python -m tests.browser_provision`. |
 | `.github/workflows/ci.yml` | Шаг `make deps-browser` между `make deps` и `make check`. |
 | `tests/test_browser_prerequisites.py` | Тесты самой подготовки: поиск, проба, политика fail/skip, CLI, `Makefile`, `ci.yml`, `pyproject.toml`. |
+| `tests/test_browser_nonroot_provisioning.py` | Тесты non-root provisioning: `platform_tag`, загрузка и распаковка CfT в кэш, приоритет `WISHENKA_CHROMIUM_BIN` -> `PATH` -> кэш, идемпотентность, `Makefile` без `sudo`. |
 | `pyproject.toml` | Маркер `browser` и dev-зависимость `websockets>=13.0` (клиент CDP). |
 
 Основные функции `tests/browser_support.py`:
 
+- `managed_cache_dir(env)` — определяет каталог управляемого кэша строго по `env`:
+  `WISHENKA_CHROMIUM_CACHE_DIR` -> `$XDG_CACHE_HOME/wishenka/chromium` -> `$HOME/.cache/wishenka/chromium`
+  (или `None`, если ни одна из переменных не задана).
 - `find_candidates(env, path=None)` — список кандидатов (порядок ниже).
 - `probe(executable, timeout=10.0)` — запускает `<браузер> --version`, никогда не бросает
   исключений, возвращает `ProbeResult(ok, version, detail)`.
@@ -46,15 +51,34 @@
   исправить.
 - `main()` — точка входа CLI с кодами выхода `0`, `2`, `3`.
 
+Основные функции `tests/browser_provision.py`:
+
+- `platform_tag(system=None, machine=None)` — возвращает тег платформы CfT (`linux64` для
+  `x86_64`/`amd64` или `linux-arm64` для `aarch64`/`arm64`; для других ОС и архитектур бросает `ValueError`).
+- `provision_chromium(env, *, version=None, url_template=None, timeout=120.0)` — скачивает
+  зафиксированную версию Chrome for Testing (`DEFAULT_CFT_VERSION = "159.0.8154.6"`) в управляемый
+  кэш без `root`/`sudo`, безопасно распаковывает архив (с защитой от path traversal и
+  восстановлением прав на исполняемые файлы и `.so`), атомарно переносит в
+  `<cache_dir>/<platform>-<version>/chrome-<platform>/chrome` и проверяет через `probe(...)`.
+  Возвращает `ProvisionResult(ok, executable, message, downloaded)`.
+- `main(argv=None)` — CLI `python -m tests.browser_provision [--chromium-version <версия>]` с
+  кодами выхода `0` (успех) и `1` (ошибка).
+
 ### Порядок поиска браузера
+
+Поиск выполняется строго в следующем приоритете: `WISHENKA_CHROMIUM_BIN` -> `PATH` -> управляемый кэш.
 
 1. Если задана `WISHENKA_CHROMIUM_BIN` (непустая после обрезки пробелов): единственный кандидат —
    этот путь. Он должен быть обычным файлом с правом на выполнение, иначе кандидатов нет. Отката на
-   `PATH` нет.
+   `PATH` и управляемый кэш нет.
 2. Иначе по `PATH` ищутся имена `chromium`, `chromium-browser`, `google-chrome-stable`,
    `google-chrome` (в этом порядке). Найденные пути приводятся к абсолютным (`abspath`) и
    дублирующиеся пути отбрасываются. Символические ссылки не разыменовываются (`realpath` не
    используется), поэтому ссылки на одну и ту же заглушку проверяются отдельно.
+3. Далее проверяется управляемый кэш (`managed_cache_dir(env)`): ищутся исполняемые файлы по
+   шаблону `*/chrome-*/chrome` в обратном лексикографическом порядке. Если задана
+   `WISHENKA_CHROMIUM_VERSION`, сборки с суффиксом `-<версия>` ставятся первыми. Дубликаты с `PATH`
+   отбрасываются.
 
 ### Проба
 
@@ -89,11 +113,25 @@ make deps-browser
 Поведение `make deps-browser`:
 
 - Браузер найден: печатает путь и версию, ничего не устанавливает.
-- Код `2`, не задана `WISHENKA_CHROMIUM_BIN`, `ID=debian` в `/etc/os-release` и есть `apt-get`:
-  выполняет `apt-get update` и `apt-get install -y chromium` (с `sudo`, если пользователь не root),
-  затем повторяет проверку.
-- Любой другой случай (Ubuntu, другие дистрибутивы, непригодная `WISHENKA_CHROMIUM_BIN`, код `3`):
-  ничего не устанавливает, печатает сообщение и завершается с кодом проверки.
+- Код `2`, не задана `WISHENKA_CHROMIUM_BIN`, `ID=debian` в `/etc/os-release`, есть `apt-get` и
+  текущий пользователь — `root` (`id -u == 0`) или работает беспарольный `sudo` (`sudo -n true`):
+  выполняет `apt-get update` и `apt-get install -y chromium` (с `sudo`, если не `root`), затем
+  повторяет проверку.
+- Код `2`, не задана `WISHENKA_CHROMIUM_BIN`, любой другой случай (non-root без `sudo -n`, Ubuntu,
+  другие дистрибутивы): запускает `$(PYTHON) -m tests.browser_provision`, который скачивает
+  Chrome for Testing в пользовательский управляемый кэш, и повторяет `python -m tests.browser_support`.
+- Непригодная `WISHENKA_CHROMIUM_BIN` или код `3`: ничего не устанавливает, печатает сообщение и
+  завершается с кодом проверки.
+
+Прямой запуск non-root установщика (например, для предзагрузки конкретной версии в кэш):
+
+```bash
+.venv/bin/python -m tests.browser_provision
+.venv/bin/python -m tests.browser_provision --chromium-version 159.0.8154.6
+```
+
+Установщик идемпотентен: если пригодный браузер уже найден (по `WISHENKA_CHROMIUM_BIN`, на `PATH`
+или в управляемом кэше), повторная загрузка не выполняется.
 
 Запуск тестов:
 
@@ -112,7 +150,10 @@ make test
 
 | Переменная | Назначение |
 | --- | --- |
-| `WISHENKA_CHROMIUM_BIN` | Явный путь к Chromium/Chrome. Если задан и непригоден, откат на `PATH` не выполняется, `make deps-browser` ничего не устанавливает. |
+| `WISHENKA_CHROMIUM_BIN` | Явный путь к Chromium/Chrome. Если задан и непригоден, откат на `PATH` и управляемый кэш не выполняется, `make deps-browser` ничего не устанавливает. |
+| `WISHENKA_CHROMIUM_CACHE_DIR` | Явный путь к пользовательскому управляемому кэшу Chromium. Если не задан, используется `$XDG_CACHE_HOME/wishenka/chromium`, затем `$HOME/.cache/wishenka/chromium`. |
+| `WISHENKA_CHROMIUM_VERSION` | Версия Chrome for Testing для `python -m tests.browser_provision` (по умолчанию `159.0.8154.6`) и приоритетная версия при поиске в управляемом кэше. Перекрывается аргументом CLI `--chromium-version`. |
+| `WISHENKA_CHROMIUM_URL_TEMPLATE` | Шаблон URL архива CfT с плейсхолдерами `{version}` и `{platform}` (для локальных зеркал или `file://` в тестах). |
 | `WISHENKA_SKIP_BROWSER_TESTS` | Значение ровно `1` включает локальный opt-out: фикстура пропускает тесты с причиной (SKIPPED). Другие значения (`true`, `yes` и т. п.) opt-out не включают. |
 | `CI` | Если непустая и после обрезки пробелов и приведения к нижнему регистру не равна `0`, `false`, `no`, считается признаком CI; тогда opt-out игнорируется. Значения вроде `off` также считаются CI. |
 
@@ -152,12 +193,26 @@ CLI `python -m tests.browser_support` и `make deps-browser` opt-out не учи
 ### Сообщение «Chromium is required for browser UI tests»
 
 **Симптом:** браузерные тесты завершаются ERROR at setup, `make deps-browser` выходит с кодом `2`.  
-**Решение:** выполните `make deps-browser` (на Debian пакет будет установлен). На других системах
-установите Chromium или Google Chrome и либо добавьте его в `PATH`, либо задайте путь:
+**Решение:** выполните `make deps-browser` (на Debian с `root`/`sudo -n` ставится пакет `chromium`,
+в остальных случаях — включая non-root окружения и Ubuntu — `python -m tests.browser_provision`
+скачивает Chrome for Testing в управляемый кэш). Либо установите Chromium/Google Chrome вручную
+и добавьте его в `PATH` или задайте путь:
 
 ```bash
 export WISHENKA_CHROMIUM_BIN=/path/to/chrome
 ```
+
+### Ошибка запуска после non-root установки: отсутствуют системные библиотеки
+
+**Симптом:** `python -m tests.browser_provision` (или `make deps-browser`) скачал Chrome for Testing,
+но завершается ошибкой `Provisioned Chromium at ... failed '--version' check (...)` (каталог
+неудачной установки при этом автоматически удаляется из кэша).  
+**Причина:** бинарник CfT не требует `root` для распаковки, но динамически слинкован с системными
+библиотеками Linux; в минимальных контейнерах их может не хватать (типичные ошибки `error while loading shared libraries: libnss3.so` и аналогичные).  
+**Решение:** установите недостающие разделяемые библиотеки (например, `libnss3`, `libnspr4`,
+`libgbm1`, `libatk1.0-0`, `libcups2`, `libxkbcommon0`) через системный пакетный менеджер или
+задайте путь к уже установленному рабочему браузеру через `WISHENKA_CHROMIUM_BIN`. Для
+диагностики конкретного бинарника можно выполнить `ldd <путь_к_chrome> | grep "not found"`.
 
 ### Найдена snap-заглушка (код `3`, подсказка про snap)
 
@@ -166,9 +221,10 @@ export WISHENKA_CHROMIUM_BIN=/path/to/chrome
 отсутствии snap она не запускается. Snap Chromium не поддерживается: confinement (приватный `/tmp`)
 может скрыть профиль браузера в `tmp_path`.  
 **Решение:** установите Chromium из Debian или Google Chrome (`.deb`) и задайте
-`WISHENKA_CHROMIUM_BIN`. Если рабочий браузер найден по пути `/snap/...`, фикстура его
-использует; предупреждение о confinement есть только в `BrowserCheck.message` и не выводится ни
-фикстурой, ни `make deps-browser`. `make deps-browser` на Ubuntu браузер не ставит.
+`WISHENKA_CHROMIUM_BIN`, либо удалите snap-заглушку, чтобы `make deps-browser` скачал CfT в
+пользовательский кэш (при наличии `rc=3` от заглушки автоматическая установка не запускается).
+Если рабочий браузер найден по пути `/snap/...`, фикстура его использует; предупреждение о
+confinement есть только в `BrowserCheck.message` и не выводится ни фикстурой, ни `make deps-browser`.
 
 ### Зависшая проба
 

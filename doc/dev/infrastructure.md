@@ -52,7 +52,7 @@ wishenka/
 | `make help` | Отображает интерактивный список всех доступных команд с кратким описанием (действие по умолчанию). |
 | `make venv` | Создает виртуальное окружение `.venv` (если отсутствует) и обновляет `pip`. |
 | `make deps` | Создает `.venv` и устанавливает проект в editable-режиме вместе с dev-зависимостями (`pip install -e ".[dev]"`). |
-| `make deps-browser` | Готовит Chromium/Chrome для browser UI-тестов: находит и проверяет браузер, на Debian без браузера ставит `chromium` через `apt-get`. Не входит в `make test` и `make check`; подробности в [testing.md](testing.md). |
+| `make deps-browser` | Готовит Chromium/Chrome для browser UI-тестов: находит и проверяет браузер, при отсутствии на Debian с `root`/`sudo -n` ставит `chromium` через `apt-get`, иначе скачивает Chrome for Testing в пользовательский кэш через `python -m tests.browser_provision`. Не входит в `make test` и `make check`; подробности в [testing.md](testing.md). |
 | `make build` | Проверяет синтаксическую корректность и компилируемость Python-файлов через `python -m compileall`. |
 | `make analyze` | Запускает полный статический анализ: линтер `ruff check`, проверку стиля `ruff format --check` и статический анализатор типов `mypy`. |
 | `make format` | Автоматически форматирует код (`ruff format`) и применяет безопасные автофиксы (`ruff check --fix`). |
@@ -226,7 +226,7 @@ curl http://localhost:8000/healthz
 1. **Checkout repository**: клонирование репозитория через `actions/checkout@v4`.
 2. **Set up Python 3.12**: развертывание среды Python 3.12 с кэшированием pip-зависимостей (`actions/setup-python@v5`).
 3. **Install dependencies**: вызов `make deps` для установки проекта и dev-пакетов.
-4. **Install browser for UI tests**: вызов `make deps-browser`: проверяет браузер, предустановленный в образе `ubuntu-latest`; если подходящего нет, шаг падает с понятным сообщением (см. [testing.md](testing.md)).
+4. **Install browser for UI tests**: вызов `make deps-browser`: проверяет браузер, предустановленный в образе `ubuntu-latest` (или управляемом кэше); при отсутствии подходящего браузера скачивает Chrome for Testing в пользовательский кэш через `python -m tests.browser_provision` (см. [testing.md](testing.md)).
 5. **Run Quality Gate**: вызов `make check`, который последовательно проверяет форматирование, линтер, строгую типизацию Mypy и запускает тесты Pytest параллельно (`pytest-xdist`); число воркеров определяется по числу ядер и памяти раннера, время на `ubuntu-latest` ещё не измерено (раздел «Параллельный запуск тестов (WISHENKA-166)» в [testing.md](testing.md)).
 
 Browser UI-тесты в CI не пропускаются: при отсутствии браузера они завершаются ошибкой, а `WISHENKA_SKIP_BROWSER_TESTS=1` в CI игнорируется.
@@ -272,7 +272,7 @@ def my_function(param: str) -> None: ...
 ### 8.5. Нет Chromium для browser UI-тестов (`Chromium is required for browser UI tests`, snap-заглушка)
 
 **Симптом:** браузерные тесты завершаются ERROR at setup, а `make deps-browser` выходит с кодом `2` (браузер не найден) или `3` (найден, но не запускается, например snap-заглушка `/usr/bin/chromium`).  
-**Решение:** выполните `make deps-browser` (на Debian пакет ставится автоматически). На Ubuntu и других системах установите Chromium из Debian или Google Chrome и задайте путь: `export WISHENKA_CHROMIUM_BIN=/path/to/chrome`. Snap Chromium не поддерживается. Локальный пропуск: `WISHENKA_SKIP_BROWSER_TESTS=1` (в CI не действует). Подробности: [testing.md](testing.md).
+**Решение:** выполните `make deps-browser` (на Debian с `root`/`sudo -n` пакет ставится автоматически, в остальных случаях Chrome for Testing скачивается в пользовательский кэш без `root`). Если на машине уже установлен Chromium или Google Chrome, можно задать путь: `export WISHENKA_CHROMIUM_BIN=/path/to/chrome`. Snap Chromium не поддерживается. Локальный пропуск: `WISHENKA_SKIP_BROWSER_TESTS=1` (в CI не действует). Подробности: [testing.md](testing.md).
 
 ### 8.6. Пересоздание окружения «с нуля»
 

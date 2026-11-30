@@ -11,9 +11,12 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 BIN_VAR = "WISHENKA_CHROMIUM_BIN"
+CACHE_DIR_VAR = "WISHENKA_CHROMIUM_CACHE_DIR"
+VERSION_VAR = "WISHENKA_CHROMIUM_VERSION"
 SKIP_VAR = "WISHENKA_SKIP_BROWSER_TESTS"
 DEFAULT_PROBE_TIMEOUT = 10.0
 _NOT_CI = frozenset({"", "0", "false", "no"})
@@ -61,8 +64,41 @@ def is_snap_path(path: str) -> bool:
     return path.startswith("/snap/")
 
 
+def managed_cache_dir(env: Mapping[str, str]) -> Path | None:
+    """Resolve the managed Chromium cache directory strictly from ``env``."""
+    explicit = env.get(CACHE_DIR_VAR, "").strip()
+    if explicit:
+        return Path(explicit)
+    xdg = env.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return Path(xdg) / "wishenka" / "chromium"
+    home = env.get("HOME", "").strip()
+    if home:
+        return Path(home) / ".cache" / "wishenka" / "chromium"
+    return None
+
+
+def _managed_cache_candidates(env: Mapping[str, str]) -> list[str]:
+    """List executable binaries inside the managed cache directory."""
+    cache_dir = managed_cache_dir(env)
+    if cache_dir is None or not cache_dir.is_dir():
+        return []
+    requested_version = env.get(VERSION_VAR, "").strip()
+    entries = sorted(cache_dir.glob("*/chrome-*/chrome"), reverse=True)
+    if requested_version:
+        preferred = [p for p in entries if p.parent.parent.name.endswith(f"-{requested_version}")]
+        others = [p for p in entries if p not in preferred]
+        entries = preferred + others
+    found: list[str] = []
+    for candidate in entries:
+        path_str = os.path.abspath(str(candidate))
+        if os.path.isfile(path_str) and os.access(path_str, os.X_OK) and path_str not in found:
+            found.append(path_str)
+    return found
+
+
 def find_candidates(env: Mapping[str, str], path: str | None = None) -> list[str]:
-    """List browser candidates; an explicit ``WISHENKA_CHROMIUM_BIN`` has no ``PATH`` fallback."""
+    """List browser candidates: explicit bin -> PATH -> managed cache."""
     explicit = env.get(BIN_VAR, "").strip()
     if explicit:
         usable = os.path.isfile(explicit) and os.access(explicit, os.X_OK)
@@ -75,6 +111,9 @@ def find_candidates(env: Mapping[str, str], path: str | None = None) -> list[str
         absolute = os.path.abspath(located)
         if absolute not in found:
             found.append(absolute)
+    for cached in _managed_cache_candidates(env):
+        if cached not in found:
+            found.append(cached)
     return found
 
 
