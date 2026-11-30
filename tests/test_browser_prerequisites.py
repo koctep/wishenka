@@ -22,6 +22,7 @@ import sys
 import time
 import tomllib
 from collections.abc import Iterator
+from html.parser import HTMLParser
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -550,6 +551,29 @@ def test_new_browser_modules_declare_marker_and_timeout() -> None:
     assert not problems, "; ".join(problems)
 
 
+class _HttpsScriptParser(HTMLParser):
+    """Collect ``https://`` ``src`` attribute values from ``<script>`` start tags."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.srcs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "script":
+            return
+        for name, value in attrs:
+            if name == "src" and value is not None and value.startswith("https://"):
+                self.srcs.append(value)
+
+
+def _extract_https_script_srcs(html: str) -> list[str]:
+    """Return ``https://`` ``src`` URLs from ``<script>`` tags in *html*."""
+    parser = _HttpsScriptParser()
+    parser.feed(html)
+    parser.close()
+    return parser.srcs
+
+
 def test_browser_cdp_urls_match_base_template() -> None:
     """External script URLs intercepted in ``tests/browser_cdp.py`` match ``base.html``."""
     from tests.browser_cdp import HTMX_URL, JSON_ENC_URL, TELEGRAM_URL
@@ -557,9 +581,35 @@ def test_browser_cdp_urls_match_base_template() -> None:
     base_html = (
         Path(__file__).resolve().parent.parent / "wishenka" / "web" / "templates" / "base.html"
     ).read_text(encoding="utf-8")
-    template_urls = set(re.findall(r'<script\s+src="(https://[^"]+)"', base_html))
+    template_urls = set(_extract_https_script_srcs(base_html))
     cdp_urls = {TELEGRAM_URL, HTMX_URL, JSON_ENC_URL}
     assert template_urls == cdp_urls, (
         f"base.html external script URLs {sorted(template_urls)} != "
         f"browser_cdp.py URLs {sorted(cdp_urls)}"
     )
+
+
+def test_extract_https_script_srcs_handles_attributes_before_src() -> None:
+    """``_extract_https_script_srcs`` handles attribute order, quotes, multiline, and comments."""
+    html = """
+    <html>
+      <head>
+        <script defer src="https://example.com/defer.js"></script>
+        <script async crossorigin="anonymous" src="https://example.com/async.js"></script>
+        <script
+          defer
+          src="https://example.com/multiline.js"
+        ></script>
+        <script src='https://example.com/single.js'></script>
+        <script src="/static/app.js" defer></script>
+        <script>console.log("inline");</script>
+        <!-- <script src="https://example.com/commented.js"></script> -->
+      </head>
+    </html>
+    """
+    assert _extract_https_script_srcs(html) == [
+        "https://example.com/defer.js",
+        "https://example.com/async.js",
+        "https://example.com/multiline.js",
+        "https://example.com/single.js",
+    ]
