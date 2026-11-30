@@ -54,7 +54,7 @@ async def auth_telegram(
 
     try:
         user_record = await user_store.upsert_user(user)
-    except UserStoreBusyError as err:
+    except UserStoreBusyError:
         logger.warning(
             "Telegram auth busy while persisting user",
             extra={
@@ -62,10 +62,7 @@ async def auth_telegram(
                 "status_code": status.HTTP_503_SERVICE_UNAVAILABLE,
             },
         )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(err),
-        ) from err
+        raise
 
     service = SessionTokenService(
         secret_key=settings.secret_key,

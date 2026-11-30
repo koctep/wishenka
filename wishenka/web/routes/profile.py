@@ -228,7 +228,7 @@ async def update_profile_locale(
 
     try:
         updated = await user_store.set_locale(current_user.telegram_id, target_locale)
-    except UserStoreBusyError as err:
+    except UserStoreBusyError:
         logger.warning(
             "Locale update busy while persisting user",
             extra={
@@ -237,10 +237,7 @@ async def update_profile_locale(
                 "status_code": status.HTTP_503_SERVICE_UNAVAILABLE,
             },
         )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(err),
-        ) from err
+        raise
     except UserNotFoundError as err:
         logger.warning(
             "Locale update failed: user profile not found",
@@ -345,7 +342,7 @@ async def update_profile_birthdate(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=t("settings.invalid_birthdate", locale),
         ) from err
-    except UserStoreBusyError as err:
+    except UserStoreBusyError:
         logger.warning(
             "Birthdate update busy while persisting user",
             extra={
@@ -354,10 +351,7 @@ async def update_profile_birthdate(
                 "status_code": status.HTTP_503_SERVICE_UNAVAILABLE,
             },
         )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(err),
-        ) from err
+        raise
     except UserNotFoundError as err:
         logger.warning(
             "Birthdate update failed: user profile not found",

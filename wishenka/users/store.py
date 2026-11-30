@@ -7,7 +7,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 from sqlalchemy import Row, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -69,7 +69,20 @@ class UserStoreBusyError(RuntimeError):
 class UserStore:
     """Async transactional SQLite storage for user entities."""
 
-    def __init__(self, database_url: str, *, engine: AsyncEngine | None = None) -> None:
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        engine: AsyncEngine | None = None,
+        busy_timeout_ms: int = 5000,
+    ) -> None:
+        if (
+            isinstance(busy_timeout_ms, bool)
+            or not isinstance(busy_timeout_ms, int)
+            or busy_timeout_ms <= 0
+        ):
+            raise ValueError("busy_timeout_ms must be a positive integer")
+        self._busy_timeout_ms = busy_timeout_ms
         self.database_url = database_url
         self._external_engine = engine is not None
         if engine is not None:
@@ -83,11 +96,34 @@ class UserStore:
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
             self.engine = create_async_engine(
                 database_url,
-                connect_args={"timeout": 5},
+                connect_args={"timeout": self._busy_timeout_ms / 1000},
                 hide_parameters=True,
             )
-            configure_immediate_transactions(self.engine.sync_engine)
+            configure_immediate_transactions(
+                self.engine.sync_engine,
+                busy_timeout_ms=self._busy_timeout_ms,
+            )
         self._initialized = False
+
+    @staticmethod
+    def _raise_if_busy(exc: SQLAlchemyError, *, operation: str) -> None:
+        """Log and translate SQLite busy errors into UserStoreBusyError."""
+        if is_sqlite_busy(exc):
+            logger.warning(
+                "User store operation rolled back because the database was busy",
+                extra={"event": "user_store_busy", "operation": operation},
+            )
+            raise UserStoreBusyError("User service is temporarily busy; please retry") from exc
+
+    @staticmethod
+    def _raise_storage_error(exc: SQLAlchemyError, *, operation: str) -> NoReturn:
+        """Translate SQLAlchemyError into UserStoreBusyError or RuntimeError."""
+        UserStore._raise_if_busy(exc, operation=operation)
+        logger.error(
+            "User store operation failed due to database error",
+            extra={"event": "user_store_error", "operation": operation},
+        )
+        raise RuntimeError("User storage operation failed") from exc
 
     async def _immediate(
         self,
@@ -105,19 +141,7 @@ class UserStore:
             except SQLAlchemyError as exc:
                 if conn.in_transaction():
                     await conn.rollback()
-                if is_sqlite_busy(exc):
-                    logger.warning(
-                        "User store operation rolled back because the database was busy",
-                        extra={"event": "user_store_busy", "operation": operation},
-                    )
-                    raise UserStoreBusyError(
-                        "User service is temporarily busy; please retry"
-                    ) from exc
-                logger.error(
-                    "User store operation failed due to database error",
-                    extra={"event": "user_store_error", "operation": operation},
-                )
-                raise RuntimeError("User storage operation failed") from exc
+                self._raise_storage_error(exc, operation=operation)
             except BaseException:
                 if conn.in_transaction():
                     await conn.rollback()
@@ -146,14 +170,7 @@ class UserStore:
                 await conn.exec_driver_sql("PRAGMA query_only = ON")
                 return await work(conn)
             except SQLAlchemyError as exc:
-                if is_sqlite_busy(exc):
-                    logger.warning(
-                        "User store operation rolled back because the database was busy",
-                        extra={"event": "user_store_busy", "operation": operation},
-                    )
-                    raise UserStoreBusyError(
-                        "User service is temporarily busy; please retry"
-                    ) from exc
+                self._raise_if_busy(exc, operation=operation)
                 raise
             finally:
                 has_active_exc = sys.exc_info()[1] is not None
@@ -182,21 +199,11 @@ class UserStore:
                 try:
                     await autocommit_conn.exec_driver_sql("PRAGMA journal_mode=WAL")
                     await autocommit_conn.exec_driver_sql("PRAGMA synchronous=NORMAL")
-                    await autocommit_conn.exec_driver_sql("PRAGMA busy_timeout=5000")
-                except SQLAlchemyError as exc:
-                    if is_sqlite_busy(exc):
-                        logger.warning(
-                            "User store initialization busy while configuring WAL mode",
-                            extra={"event": "user_store_busy", "operation": "initialize"},
-                        )
-                        raise UserStoreBusyError(
-                            "User service is temporarily busy; please retry"
-                        ) from exc
-                    logger.error(
-                        "User store initialization failed due to database error",
-                        extra={"event": "user_store_error", "operation": "initialize"},
+                    await autocommit_conn.exec_driver_sql(
+                        f"PRAGMA busy_timeout={self._busy_timeout_ms}"
                     )
-                    raise RuntimeError("User storage operation failed") from exc
+                except SQLAlchemyError as exc:
+                    self._raise_storage_error(exc, operation="initialize")
 
         await upgrade_to_head(self.database_url)
         self._initialized = True

@@ -23,7 +23,7 @@ from wishenka.logging import configure_logging
 from wishenka.notices.sender import NoticeSender, build_sender
 from wishenka.notices.store import NoticeStore
 from wishenka.notices.worker import NoticeWorker
-from wishenka.users.store import UserStore
+from wishenka.users.store import UserStore, UserStoreBusyError
 from wishenka.web.rate_limit import (
     PublicLinkRateLimitMiddleware,
     SlidingWindowRateLimiter,
@@ -147,15 +147,25 @@ async def _stop_notice_worker(app: FastAPI) -> None:
         )
 
 
-def install_inventory_busy_handler(app: FastAPI) -> None:
-    """Return HTTP 503 when a shared-repository lock leaves the route uncaught."""
+def _install_busy_handler(app: FastAPI, exc_type: type[Exception]) -> None:
+    """Register a FastAPI exception handler returning HTTP 503 for a busy error."""
 
-    @app.exception_handler(InventoryBusyError)
-    async def inventory_busy(_request: Request, exc: InventoryBusyError) -> JSONResponse:
+    @app.exception_handler(exc_type)
+    async def busy_handler(_request: Request, exc: Exception) -> JSONResponse:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"detail": str(exc)},
         )
+
+
+def install_inventory_busy_handler(app: FastAPI) -> None:
+    """Return HTTP 503 when a shared-repository lock leaves the route uncaught."""
+    _install_busy_handler(app, InventoryBusyError)
+
+
+def install_user_store_busy_handler(app: FastAPI) -> None:
+    """Return HTTP 503 when a user-storage lock leaves the route uncaught."""
+    _install_busy_handler(app, UserStoreBusyError)
 
 
 def create_app(
@@ -281,6 +291,7 @@ def create_app(
     app.include_router(sharing_router)
     install_unavailable_page(app)
     install_inventory_busy_handler(app)
+    install_user_store_busy_handler(app)
 
     @app.get("/healthz")
     async def healthcheck() -> dict[str, Any]:
