@@ -428,7 +428,7 @@ class NoticeStore:
                         "DELETE FROM reminder_outbox "
                         "WHERE id IN ("
                         "SELECT id FROM reminder_outbox "
-                        "WHERE COALESCE(updated_at, next_attempt_at) <= :threshold_epoch "
+                        "WHERE updated_at <= :threshold_epoch "
                         "AND status IN ('sent', 'skipped', 'failed') "
                         "AND (kind NOT IN ('list', 'birthday') OR event_date < :today_utc) "
                         "ORDER BY id LIMIT :batch_size"

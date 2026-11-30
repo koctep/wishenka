@@ -81,7 +81,7 @@ Private /birthdays -------- birthday_entries /
 
 ### Database Schema and Migrations
 
-Five Alembic revisions extend the wishlist database schema for notifications, reminders, and retention (see [`doc/dev/migrations.md`](migrations.md)):
+Seven Alembic revisions extend the wishlist database schema for notifications, reminders, and retention (see [`doc/dev/migrations.md`](migrations.md)):
 
 1. **`add_birthday_reminders`** (down revision `add_bot_capture_order`):
    - `bot_destinations(user_id PRIMARY KEY, chat_id, active DEFAULT 1)`: records verified private
@@ -146,6 +146,9 @@ Five Alembic revisions extend the wishlist database schema for notifications, re
 6. **`unify_user_keys_and_cascades`** (down revision `add_receipt_delivery_fence`, `WISHENKA-188`):
    - Migrates `bot_destinations.user_id`, `birthday_entries.owner_id`, and `birthday_input.owner_id` from `users.id` to `users(telegram_id)` with `ON DELETE CASCADE`.
    - Rebuilds `reminder_outbox` with `ON DELETE CASCADE` foreign keys on `user_id` (`users(telegram_id)`), `list_id` (`wl_lists(id)`), `item_id` (`wl_items(id)`), and `birthday_id` (`birthday_entries(id)`), cleaning any orphaned rows during rebuild.
+7. **`add_outbox_retention_indexes`** (down revision `add_view_history_recorded_seq`, `WISHENKA-257`, `ROLLBACK_POLICY = "reversible"`):
+   - Creates `idx_notification_outbox_status_updated` on `notification_outbox(status, updated_at)` so retention purge queries seek directly by `(status, updated_at)`.
+   - Backfills `reminder_outbox.updated_at = COALESCE(claimed_at, next_attempt_at)` where `updated_at IS NULL`.
 
 ### Surprise Protection and Live Eligibility Rules
 
@@ -391,7 +394,8 @@ Implemented in `wishenka/bot/birthdays.py` (`create_birthday_router`), mounted b
      `WishlistStore._persist_wish` and no other `active` or `purchased` promise exists for
      `(wish_item_id, user_id)`, pending/sending `notification_outbox` rows (`skip_reason = 'target_gone'`)
      and `reminder_outbox` rows (`kind IN ('receipt_increased', 'receipt_reverted')`) are atomically
-     marked `skipped` in the same transaction.
+     marked `skipped` (clearing `claim_token` and `claimed_at`, and stamping `updated_at`) in the
+     same transaction.
 
 ### Retention Cleanup
 
@@ -404,17 +408,17 @@ Implemented in `wishenka/bot/birthdays.py` (`create_birthday_router`), mounted b
    transaction deleting at most `batch_size` rows per queue (`ORDER BY id LIMIT :batch_size`) and
    loops until both queues return fewer than `batch_size` rows:
    - **`notification_outbox`:** deletes terminal rows with `updated_at <= threshold`
-     (`now - receipt_notice_retention_days * 86400`), while preserving `notice_receipt_keys` so
-     purged receipts cannot be re-enqueued as duplicates.
-   - **`reminder_outbox`:** deletes terminal rows with
-     `COALESCE(updated_at, next_attempt_at) <= reminder_cutoff`
-     (`now - reminder_retention_days * 86400`) that satisfy the **active-cycle guard**:
+     (`now - receipt_notice_retention_days * 86400`) via `idx_notification_outbox_status_updated`,
+     while preserving `notice_receipt_keys` so purged receipts cannot be re-enqueued as duplicates.
+   - **`reminder_outbox`:** deletes terminal rows directly with `updated_at <= reminder_cutoff`
+     (`now - reminder_retention_days * 86400`, without `COALESCE` so SQLite uses
+     `idx_reminder_outbox_status_updated` for a range seek) that satisfy the **active-cycle guard**:
      `kind NOT IN ('list', 'birthday') OR event_date < today_utc`. Keeping terminal `list` and
      `birthday` reminders until `event_date < today_utc` preserves `occurrence_key` deduplication
      (`INSERT OR IGNORE`) for the current/upcoming occasion cycle. All `reminder_outbox` writers
-     (`scheduler.py`, `events.py`, `reminders.py`, `store.py`, `worker.py`, `operator.py`) stamp
-     `updated_at` on inserts and state transitions (`COALESCE` preserves compatibility with legacy
-     rows where `updated_at` is `NULL`).
+     (`scheduler.py`, `events.py`, `reminders.py`, `store.py`, `worker.py`, `operator.py`, and
+     `WishlistStore._persist_wish` when marking `status = 'skipped'`) stamp `updated_at` on inserts
+     and state transitions, and `add_outbox_retention_indexes` backfills any remaining `NULL` rows.
    - **Preserved rows:** `pending`, `sending`, and `uncertain` rows in both tables are never purged.
 
 2. **`NoticeStore.purge_retention_records(*, birthday_threshold, destination_threshold, receipt_key_threshold)`**

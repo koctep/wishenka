@@ -107,36 +107,36 @@ async def test_purge_finished_drains_both_outboxes_and_preserves_protected_rows(
                 db,
                 "INSERT INTO reminder_outbox "
                 "(occurrence_key, kind, user_id, birthday_id, revision, event_date, "
-                "status, attempts, next_attempt_at) "
-                "VALUES (?, 'birthday', 101, ?, 1, ?, ?, 1, ?)",
-                (f"bday:expired:{idx}", idx, past_event, status, old_epoch),
+                "status, attempts, next_attempt_at, updated_at) "
+                "VALUES (?, 'birthday', 101, ?, 1, ?, ?, 1, ?, ?)",
+                (f"bday:expired:{idx}", idx, past_event, status, old_epoch, old_epoch),
             )
         # Protected 1: non-terminal (uncertain) even though old.
         sql_exec(
             db,
             "INSERT INTO reminder_outbox "
             "(occurrence_key, kind, user_id, birthday_id, revision, event_date, "
-            "status, attempts, next_attempt_at) "
-            "VALUES ('bday:uncertain', 'birthday', 101, 99, 1, ?, 'uncertain', 1, ?)",
-            (past_event, old_epoch),
+            "status, attempts, next_attempt_at, updated_at) "
+            "VALUES ('bday:uncertain', 'birthday', 101, 99, 1, ?, 'uncertain', 1, ?, ?)",
+            (past_event, old_epoch, old_epoch),
         )
         # Protected 2: terminal but fresh.
         sql_exec(
             db,
             "INSERT INTO reminder_outbox "
             "(occurrence_key, kind, user_id, birthday_id, revision, event_date, "
-            "status, attempts, next_attempt_at) "
-            "VALUES ('bday:fresh', 'birthday', 101, 100, 1, ?, 'sent', 1, ?)",
-            (past_event, fresh_epoch),
+            "status, attempts, next_attempt_at, updated_at) "
+            "VALUES ('bday:fresh', 'birthday', 101, 100, 1, ?, 'sent', 1, ?, ?)",
+            (past_event, fresh_epoch, fresh_epoch),
         )
         # Protected 3: terminal and old, but active-cycle occasion reminder.
         sql_exec(
             db,
             "INSERT INTO reminder_outbox "
             "(occurrence_key, kind, user_id, list_id, revision, event_date, "
-            "status, attempts, next_attempt_at) "
-            "VALUES ('occasion:1:101:2030-01-25:7', 'list', 101, 1, 1, ?, 'sent', 1, ?)",
-            (active_event, old_epoch),
+            "status, attempts, next_attempt_at, updated_at) "
+            "VALUES ('occasion:1:101:2030-01-25:7', 'list', 101, 1, 1, ?, 'sent', 1, ?, ?)",
+            (active_event, old_epoch, old_epoch),
         )
 
         # Spy on store.transaction to verify bounded multi-transaction execution.
@@ -180,7 +180,7 @@ async def test_purge_finished_drains_both_outboxes_and_preserves_protected_rows(
 async def test_reminder_outbox_has_updated_at_column_index_and_coalesce_retention(
     tmp_path: Path,
 ) -> None:
-    """reminder_outbox has updated_at + index and uses COALESCE(updated_at, next_attempt_at)."""
+    """reminder_outbox has updated_at + index and filters directly on updated_at."""
     db = tmp_path / "reminder_updated_at.db"
     async with open_store(db) as store:
         settings = Settings(database_url=f"sqlite+aiosqlite:///{db}")
@@ -222,7 +222,7 @@ async def test_reminder_outbox_has_updated_at_column_index_and_coalesce_retentio
             "VALUES ('rem:old-updated', 'birthday', 101, 2, 1, ?, 'sent', 1, ?, ?)",
             (past_event, fresh_epoch, old_epoch),
         )
-        # 3. updated_at NULL, next_attempt_at old -> COALESCE falls back and purges.
+        # 3. updated_at NULL, next_attempt_at old -> preserved without COALESCE fallback.
         sql_exec(
             db,
             "INSERT INTO reminder_outbox "
@@ -231,21 +231,12 @@ async def test_reminder_outbox_has_updated_at_column_index_and_coalesce_retentio
             "VALUES ('rem:null-old', 'birthday', 101, 3, 1, ?, 'failed', 1, ?, NULL)",
             (past_event, old_epoch),
         )
-        # 4. updated_at NULL, next_attempt_at fresh -> COALESCE falls back and preserves.
-        sql_exec(
-            db,
-            "INSERT INTO reminder_outbox "
-            "(occurrence_key, kind, user_id, birthday_id, revision, event_date, "
-            "status, attempts, next_attempt_at, updated_at) "
-            "VALUES ('rem:null-fresh', 'birthday', 101, 4, 1, ?, 'skipped', 1, ?, NULL)",
-            (past_event, fresh_epoch),
-        )
 
         deleted = await notice_store.purge_finished(threshold, now=now, batch_size=10)
-        assert deleted == 2
+        assert deleted == 1
 
         remaining = {
             row["occurrence_key"]
             for row in sql_rows(db, "SELECT occurrence_key FROM reminder_outbox")
         }
-        assert remaining == {"rem:fresh-updated", "rem:null-fresh"}
+        assert remaining == {"rem:fresh-updated", "rem:null-old"}

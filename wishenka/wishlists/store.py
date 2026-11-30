@@ -1673,21 +1673,24 @@ class WishlistStore:
             )
             if open_promise:
                 continue
+            now_dt = datetime.now(UTC)
             gift_res = await conn.execute(
                 text(
                     "UPDATE notification_outbox SET status='skipped',skip_reason='target_gone', "
-                    "claim_token=NULL,claimed_at=NULL WHERE wish_item_id=:item "
-                    "AND giver_user_id=:user AND status IN ('pending','sending')"
+                    "claim_token=NULL,claimed_at=NULL,updated_at=:updated_at "
+                    "WHERE wish_item_id=:item AND giver_user_id=:user "
+                    "AND status IN ('pending','sending')"
                 ),
-                params,
+                {**params, "updated_at": _format_dt(now_dt)},
             )
             reminder_res = await conn.execute(
                 text(
-                    "UPDATE reminder_outbox SET status='skipped',claim_token=NULL,claimed_at=NULL "
+                    "UPDATE reminder_outbox SET status='skipped',claim_token=NULL,claimed_at=NULL, "
+                    "updated_at=:updated_at "
                     "WHERE item_id=:item AND user_id=:user AND status IN ('pending','sending') "
                     "AND kind IN ('receipt_increased','receipt_reverted')"
                 ),
-                params,
+                {**params, "updated_at": int(now_dt.timestamp())},
             )
             if gift_res.rowcount or reminder_res.rowcount:
                 notice_logger.info(

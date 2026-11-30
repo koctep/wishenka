@@ -108,7 +108,7 @@ Revision chain (linear):
     Logs `legacy_non_member_view_history_purged` (INFO, field `rows`; see
     [wishlists.md](wishlists.md#viewing-history-access-wishenka-303)). `downgrade()` logs
     `wishlist_migration_downgrade_refused` and raises `NotImplementedError`.
-23. `add_view_history_recorded_seq` (head) - adds `wl_view_history.recorded_seq`
+23. `add_view_history_recorded_seq` - adds `wl_view_history.recorded_seq`
     (WISHENKA-304). Existing rows were filled once from the old id; later
     recordings replace that value. Sets `wl_counters.view_history_seq` to
     `MAX(recorded_seq)` and rebuilds `idx_wl_view_history_user_time` as
@@ -117,6 +117,11 @@ Revision chain (linear):
     `recorded_seq`, newest recording first. The row id is not the live
     tie-break. `ROLLBACK_POLICY = "reversible"`. See
     [wishlists.md](wishlists.md#order-wishenka-304).
+24. `add_outbox_retention_indexes` (head) - creates
+    `idx_notification_outbox_status_updated` on `notification_outbox(status, updated_at)` and
+    backfills `reminder_outbox.updated_at = COALESCE(claimed_at, next_attempt_at)` where
+    `updated_at IS NULL` (WISHENKA-257). `ROLLBACK_POLICY = "reversible"`. See
+    [notifications.md](notifications.md).
 
 Details of revisions 5 and 6 are in [gift-receipt.md](gift-receipt.md), revisions 7 and 8 in
 [bot-scenarios.md](bot-scenarios.md), revisions 9 and 10 in [notifications.md](notifications.md),
@@ -413,6 +418,7 @@ and drops all nine baseline tables in reverse dependency order.
 
 | Revision | `ROLLBACK_POLICY` | `downgrade()` behavior |
 | --- | --- | --- |
+| `add_outbox_retention_indexes` | `reversible` | Drops `idx_notification_outbox_status_updated` |
 | `add_view_history_recorded_seq` | `reversible` | Drops column and restores time index |
 | `purge_legacy_non_member_view_history` | `one-way` | Logs `wishlist_migration_downgrade_refused` (`revision="purge_legacy_non_member_view_history"`) and raises `NotImplementedError` with backup-restoration guidance (purged unverified `wl_view_history` rows are not restored) |
 | `add_share_access_and_purge_favorites` | `reversible` | Drops `idx_wl_share_access_wishlist` and `wl_share_access` (schema is reversible; the `upgrade()` purge of legacy non-member `wl_favorites` rows is intentionally irreversible as a security remediation) |
@@ -437,7 +443,8 @@ and drops all nine baseline tables in reverse dependency order.
 | `add_warn_on_delete_reserved` | `one-way` | Logs `wishlist_migration_downgrade_refused` and raises `NotImplementedError` with backup-restoration guidance (SQLite column drop requires rebuilding `wl_lists`) |
 | `base_normalized` | `one-way` | Guarded: logs `wishlist_migration_downgrade_refused` and raises `NotImplementedError` by default; logs `wishlist_migration_destructive_baseline_downgrade` and drops all 9 baseline tables only when `WISHENKA_ALLOW_DESTRUCTIVE_BASELINE_DOWNGRADE=1` |
 
-A downgrade from the current head (`add_view_history_recorded_seq`) restores the
+A downgrade from the current head (`add_outbox_retention_indexes`) drops
+`idx_notification_outbox_status_updated`, and `add_view_history_recorded_seq` restores the
 time-only index and drops `recorded_seq`. The next revision,
 `purge_legacy_non_member_view_history`, refuses immediately. From
 `add_share_access_and_purge_favorites`, downgrade succeeds cleanly down
