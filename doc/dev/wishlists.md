@@ -917,7 +917,7 @@ flowchart TD
     getHistory --> listSql["WishlistRepository.list_view_history"]
     getHistory --> headers["get_wishlist_headers_by_ids"]
     getHistory --> memberships["list_user_memberships_by_wishlist_ids"]
-    getHistory --> shareRow["has_valid_share_access per non-owner non-member row"]
+    getHistory --> shareTokens["list_share_access_tokens_by_wishlist_ids"]
     removeMember["remove_member"] --> dropOne["delete_history_if_no_share_access"]
     rotate["regenerate_public_token / restore / transfer"] --> dropMany["delete_non_member_history"]
     policy --> grants["wl_share_access matches public_token"]
@@ -947,17 +947,19 @@ flowchart TD
   row exists, it loads this person's membership before the permission check.
   Neither path reads `wl_items` or `wl_reservations`. A successful header load
   adds no new log. Listing and clearing stay on the visit-and-summary path above.
-- **Opening history (WISHENKA-325)**: `RepoWishlistOps.get_history` loads the
+- **Opening history (WISHENKA-325, WISHENKA-353)**: `RepoWishlistOps.get_history` loads the
   capped visit list with `list_view_history`. When that list is empty it
-  writes `view_history_listed` and returns without either batch. Otherwise
+  writes `view_history_listed` and returns without any batch query. Otherwise
   it calls `get_wishlist_headers_by_ids` once (those headers keep `items`
   empty) and `list_user_memberships_by_wishlist_ids` once, then appends this
-  person's membership before `resolve_context`. Order, roles, favorites
-  (`GET /api/history` still calls `list_favorite_ids`), omissions, the cap,
-  and stored rows stay. A missing header is skipped. A non-owner who is not
-  a member still calls `has_valid_share_access` per remaining row. That
-  leftover read is
-  [WISHENKA-353](https://pypost.atlassian.net/browse/WISHENKA-353).
+  person's membership before `resolve_context`. For non-deleted wishlists
+  where the caller is neither owner nor member (`share_candidate_ids`), it
+  calls `list_share_access_tokens_by_wishlist_ids` once (skipping the query
+  when `share_candidate_ids` is empty) and checks
+  `share_tokens.get(wl.id) == wl.public_token` before evaluating
+  `WishlistAccessPolicy.can_view_history` in original visit order. Order,
+  roles, favorites (`GET /api/history` still calls `list_favorite_ids`),
+  omissions, the cap, and stored rows stay, and a missing header is skipped.
 - **`WishlistRepository.list_view_history`**: SQL join keeps non-deleted lists where
   the user is owner, member, or grant holder, then
   `ORDER BY viewed_at DESC, recorded_seq DESC` before `LIMIT`.
@@ -1021,6 +1023,16 @@ flowchart TD
     `GET /share/{public_token}` for an authenticated visitor without a `users`
     row returns HTTP 200, emits `view_history_user_missing` (`wishlist_id`,
     `user_id`), and persists zero `wl_view_history` rows.
+- **Share-access batch read tests (WISHENKA-353)**:
+  [`tests/test_wishenka_353_history_share_batch_repro.py`](../../tests/test_wishenka_353_history_share_batch_repro.py)
+  verifies `RepoWishlistOps.get_history` share-access batching:
+  - `test_history_open_batches_share_access_for_non_member_wishlists`: verifies
+    `list_share_access_tokens_by_wishlist_ids` is called once with all
+    non-owner, non-member wishlist IDs, `has_valid_share_access` is not called,
+    revoked/mismatched share tokens are excluded, and visit order is preserved.
+  - `test_history_open_skips_share_access_for_empty_and_owner_member_only`:
+    verifies `list_share_access_tokens_by_wishlist_ids` is not called when
+    history is empty or contains only owned/member wishlists.
 
 #### Usage
 
@@ -1083,12 +1095,12 @@ Database URL and WAL settings are in
 
 - **No `wishlist_repo_batch_read` on an empty history open.** An empty visit
   list still writes `view_history_listed` and does not call
-  `get_wishlist_headers_by_ids` or `list_user_memberships_by_wishlist_ids`.
-  Each of those methods also skips the debug line when its id list is empty.
-  A non-empty open logs the event twice: `entity` `wishlist_header`, then
-  `entity` `wishlist_member`. Share-only rows still call
-  `has_valid_share_access` one by one
-  ([WISHENKA-353](https://pypost.atlassian.net/browse/WISHENKA-353)).
+  `get_wishlist_headers_by_ids`, `list_user_memberships_by_wishlist_ids`, or
+  `list_share_access_tokens_by_wishlist_ids`. Each of those methods also skips
+  the debug line when its id list is empty. A non-empty open logs
+  `entity` `wishlist_header`, then `entity` `wishlist_member`, and logs
+  `entity` `share_access` only when at least one non-deleted, non-owner,
+  non-member wishlist is present in the visit list.
 - **`404` on `POST /api/history/{id}` with an id the caller believes is real.**
   The body is always `{"detail": "Wishlist not found"}` for a missing id, a deleted
   list, and a stranger. Check `view_history_access_denied` (`WARNING`, non-member
@@ -1695,12 +1707,15 @@ async def clear_history(
   lists and lists that fail `can_view_history` (not owner,
   not member, no current share grant). `RepoWishlistOps` loads that capped
   visit list, then one `get_wishlist_headers_by_ids` (items stay empty) and
-  one `list_user_memberships_by_wishlist_ids`. An empty visit list skips both
+  one `list_user_memberships_by_wishlist_ids`. An empty visit list skips those
   batches. The caller's membership is attached before `resolve_context`, so
-  the role stays. Favorites stay on the route (`list_favorite_ids`). Stored
-  rows stay. A missing header is skipped. A non-owner who is not a member
-  still calls `has_valid_share_access` per remaining row
+  the role stays. For non-deleted, non-owner, non-member wishlists, it
+  batches `wl_share_access` token lookups via one
+  `list_share_access_tokens_by_wishlist_ids` call (skipped when there are no
+  such candidates) instead of per-row `has_valid_share_access` queries
   ([WISHENKA-353](https://pypost.atlassian.net/browse/WISHENKA-353)).
+  Favorites stay on the route (`list_favorite_ids`). Stored rows stay. A
+  missing header is skipped.
   An in-memory `WishlistService.get_history`
   fail-closes.
   `view_history_listed` is written once, by this domain list operation, on
@@ -2018,6 +2033,12 @@ granular async operations over an active SQLAlchemy `AsyncConnection`.
   because the permission needs this person's row. Recently deleted lists, and a
   missing or deleted visit, do not. See
   [Viewing History Access](#viewing-history-access-wishenka-303).
+- `list_share_access_tokens_by_wishlist_ids(user_id: int, wishlist_ids: Sequence[int]) -> dict[int, str]`:
+  Returns granted `public_token` strings from `wl_share_access` keyed by `wishlist_id` for the
+  given `user_id` using 500-id chunks (`_chunked_unique_ids` and `_in_clause_params`). Wishlists
+  without a grant for this user are absent. An empty id list returns `{}` without querying or
+  logging. A completed read logs `wishlist_repo_batch_read` (`DEBUG`, `entity` `share_access`).
+  `RepoWishlistOps.get_history` calls this once for non-deleted, non-owner, non-member candidates.
 - `list_user_reservations(user_id: int) -> list[Reservation]`: Fetches active/purchased reservations
   created by the specified user.
 - `list_favorites(user_id: int) -> list[WishlistFavorite]`: Ordered bookmarks for caller.
@@ -2298,7 +2319,7 @@ Database operations emit structured audit logs under the `wishenka.wishlists` lo
 | `wishlist_store_read` | `INFO` | State read into service | `scoped`, `wishlist_id`, `wishlists_count`, `items_count`, `reservations_count`, `members_count`, `favorites_count`, `history_count` |
 | `wishlist_store_write` | `INFO` | Differential committed | `scoped`, `wishlist_id`, `wishlists_count`, `members_count`, `items_count`, `reservations_count`, `deleted_wishlists_count`, `deleted_members_count`, `deleted_items_count`, `deleted_reservations_count`, `deleted_share_access_count` |
 | `wishlist_repo_mutation` | `INFO` | Repository mutation | `entity`, `operation`, `entity_id` |
-| `wishlist_repo_batch_read` | `DEBUG` | Batched `IN (...)` read (`get_items_by_ids` entity `item`, `get_wishlist_headers_by_ids` entity `wishlist_header`, `list_user_memberships_by_wishlist_ids` entity `wishlist_member`) | `entity`, `requested_count`, `chunks_count`, `found_count` |
+| `wishlist_repo_batch_read` | `DEBUG` | Batched `IN (...)` read (`get_items_by_ids` entity `item`, `get_wishlist_headers_by_ids` entity `wishlist_header`, `list_user_memberships_by_wishlist_ids` entity `wishlist_member`, `list_share_access_tokens_by_wishlist_ids` entity `share_access`) | `entity`, `requested_count`, `chunks_count`, `found_count` |
 | `reservation_cabinet_read` | `DEBUG` | Cabinet hydrated in `_cabinet_service` | `include_items`, `reservations_count`, `items_count`, `wishlists_count` |
 | `reservation_cabinet_busy` | `WARNING` | `SQLITE_BUSY` on cabinet read | `operation` |
 | `reservation_cabinet_error` | `ERROR` | Non-busy `SQLAlchemyError` on cabinet read | `operation`, `error_type` |

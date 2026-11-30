@@ -1272,6 +1272,44 @@ class WishlistRepository:
         )
         return row is not None
 
+    async def list_share_access_tokens_by_wishlist_ids(
+        self, user_id: int, wishlist_ids: Sequence[int]
+    ) -> dict[int, str]:
+        """Return granted public_token keyed by wishlist_id for this user.
+
+        Empty input yields an empty dict without querying. IDs are chunked with
+        _chunked_unique_ids. Wishlists without a grant for this user are absent.
+        """
+        if not wishlist_ids:
+            return {}
+        chunks = _chunked_unique_ids(wishlist_ids)
+        tokens: dict[int, str] = {}
+        for chunk in chunks:
+            placeholders, params = _in_clause_params(chunk)
+            params["uid"] = user_id
+            stmt = text(
+                "SELECT wishlist_id, public_token "
+                "FROM wl_share_access "
+                f"WHERE user_id = :uid AND wishlist_id IN ({placeholders})"
+            )
+            rows = (await self.conn.execute(stmt, params)).all()
+            for row in rows:
+                tokens[int(row.wishlist_id)] = str(row.public_token)
+        logger.debug(
+            "Wishlist repository batch read: %d/%d share access tokens (%d chunks)",
+            len(tokens),
+            len(wishlist_ids),
+            len(chunks),
+            extra={
+                "event": "wishlist_repo_batch_read",
+                "entity": "share_access",
+                "requested_count": len(wishlist_ids),
+                "chunks_count": len(chunks),
+                "found_count": len(tokens),
+            },
+        )
+        return tokens
+
     async def user_exists(self, user_id: int) -> bool:
         """Return True if a user row exists in users for the given telegram_id."""
         row = await self.conn.scalar(

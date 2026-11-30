@@ -1451,24 +1451,32 @@ class RepoWishlistOps:
             memberships = await self.repo.list_user_memberships_by_wishlist_ids(
                 user.telegram_id, ids
             )
+        prepared: list[tuple[Wishlist, datetime, bool]] = []
+        share_candidate_ids: list[int] = []
         for entry in entries:
             wl = headers.get(entry.wishlist_id)
-            if wl is None:
+            if wl is None or wl.status == WishlistStatus.DELETED:
                 continue
             member = memberships.get(wl.id)
             if member is not None and member not in wl.members:
                 member.wishlist = wl
                 wl.members.append(member)
             ctx = WishlistAccessPolicy.resolve_context(user, wl)
-            has_share = (
-                False
-                if (ctx.is_owner or ctx.is_member)
-                else await self.repo.has_valid_share_access(
-                    user.telegram_id, wl.id, wl.public_token
-                )
+            is_owner_or_member = ctx.is_owner or ctx.is_member
+            if not is_owner_or_member:
+                share_candidate_ids.append(wl.id)
+            prepared.append((wl, entry.viewed_at, is_owner_or_member))
+        share_tokens = (
+            await self.repo.list_share_access_tokens_by_wishlist_ids(
+                user.telegram_id, share_candidate_ids
             )
+            if share_candidate_ids
+            else {}
+        )
+        for wl, viewed_at, is_owner_or_member in prepared:
+            has_share = False if is_owner_or_member else share_tokens.get(wl.id) == wl.public_token
             if WishlistAccessPolicy.can_view_history(user, wl, has_share_access=has_share):
-                results.append((wl, entry.viewed_at))
+                results.append((wl, viewed_at))
         logger.info(
             "Viewing history listed for user %s (count=%s)",
             user.telegram_id,
