@@ -55,7 +55,11 @@ from wishenka.wishlists.models import (
     WishlistRole,
     WishlistStatus,
 )
-from wishenka.wishlists.repository import WishlistRepository
+from wishenka.wishlists.repository import (
+    WishlistRepository,
+    _chunked_unique_ids,
+    _in_clause_params,
+)
 from wishenka.wishlists.schemas import MyReservationItemDTO, UserReservationsSummaryDTO
 from wishenka.wishlists.service import PendingCommitLog, WishlistService, flush_pending_commit_logs
 
@@ -414,6 +418,29 @@ async def _upsert_dirty_share_access(
                 and (entry.extra.get("user_id"), entry.extra.get("wishlist_id")) in skipped_keys
             )
         ]
+
+
+async def _delete_revoked_share_access(
+    conn: AsyncConnection,
+    deleted_sa: set[tuple[int, int]],
+) -> None:
+    """Batch-delete revoked share-access grants grouped by wishlist_id."""
+    if not deleted_sa:
+        return
+    by_wishlist: dict[int, list[int]] = {}
+    for uid, wid in deleted_sa:
+        by_wishlist.setdefault(wid, []).append(uid)
+    for wid, user_ids in by_wishlist.items():
+        for chunk in _chunked_unique_ids(user_ids):
+            placeholders, params = _in_clause_params(chunk, "uid")
+            params["wid"] = wid
+            await conn.execute(
+                text(
+                    f"DELETE FROM wl_share_access "
+                    f"WHERE wishlist_id = :wid AND user_id IN ({placeholders})"
+                ),
+                params,
+            )
 
 
 @dataclass
@@ -940,11 +967,7 @@ class WishlistStore:
 
         current_sa = set(service._share_access.keys())
         deleted_sa = set(snapshot.share_access.keys()) - current_sa
-        for uid, wid in deleted_sa:
-            await conn.execute(
-                text("DELETE FROM wl_share_access WHERE user_id = :uid AND wishlist_id = :wid"),
-                {"uid": uid, "wid": wid},
-            )
+        await _delete_revoked_share_access(conn, deleted_sa)
         await _upsert_dirty_share_access(conn, service, snapshot.share_access, set(current_wls))
 
         if wishlist_id is None:
@@ -1013,6 +1036,7 @@ class WishlistStore:
                 "deleted_members_count": len(deleted_members),
                 "deleted_items_count": len(deleted_items),
                 "deleted_reservations_count": len(deleted_res),
+                "deleted_share_access_count": len(deleted_sa),
             },
         )
         return flushed

@@ -1529,7 +1529,13 @@ async def remove_favorite(
   (including within scoped `WishlistStore.execute_wish` / `execute_wish_idempotent` transactions via
   `_load_wish` and `_persist_wish`). Anonymous `GET /api/public/wishlists/{token}` passes
   `current_user=None` and never records a grant.
-- **Access & Anti-Enumeration**: Evaluates `WishlistAccessPolicy.can_favorite(user, wl, has_share_access=...)`:
+- **Lightweight Load & Conditional Share-Access Check (`RepoWishlistOps.add_favorite`)**:
+  `RepoWishlistOps.add_favorite` loads only the wishlist header via `get_wishlist_header(wishlist_id)`
+  (skipping `wl_items` and `wl_reservations` hydration), rejects missing/deleted or owner lists,
+  queries the caller's membership via `list_user_memberships_by_wishlist_ids(user.telegram_id, [wishlist_id])`
+  (attaching any `WishlistMember` to `wl.members`), and skips `has_valid_share_access(...)` when
+  `member is not None` (only querying `wl_share_access` for non-members) before evaluating
+  `WishlistAccessPolicy.can_favorite(user, wl, has_share_access=has_share)`:
   - Raises `ValueError("Cannot favorite own wishlist")` if `wishlist.owner_id == user.telegram_id`
     (logs `favorite_own_wishlist_denied`).
   - Raises `WishlistNotFoundError` (HTTP `404`) if the wishlist does not exist, is soft-deleted
@@ -2146,7 +2152,11 @@ relational architecture, `WishlistStore` coordinates atomic row-level persistenc
    state with the initial snapshot:
    - Entities in service but not in snapshot: executed via single-row `INSERT`.
    - Entities in both snapshot and service: executed via single-row `UPDATE ... WHERE id = :id`.
-   - Entities in snapshot but not in service: executed via single-row `DELETE ... WHERE id = :id`.
+   - Entities in snapshot but not in service: executed via single-row `DELETE ... WHERE id = :id`,
+     except revoked `wl_share_access` grants (`deleted_sa`), which are batch-deleted via
+     `_delete_revoked_share_access(conn, deleted_sa)`—grouping `(user_id, wishlist_id)` pairs by
+     `wishlist_id` and executing chunked `DELETE FROM wl_share_access WHERE wishlist_id = :wid AND user_id IN (...)`
+     queries using `_chunked_unique_ids` (`_ID_BATCH_SIZE = 500`) and `_in_clause_params`.
    - All other rows across unrelated wishlists remain completely untouched.
 
 #### SQLite WAL Mode & Lock Primitives
@@ -2242,7 +2252,7 @@ Database operations emit structured audit logs under the `wishenka.wishlists` lo
 | Event (`event`) | Level | Trigger | Key Extra Attributes |
 | --- | :---: | --- | --- |
 | `wishlist_store_read` | `INFO` | State read into service | `scoped`, `wishlist_id`, `wishlists_count`, `items_count`, `reservations_count`, `members_count`, `favorites_count`, `history_count` |
-| `wishlist_store_write` | `INFO` | Differential committed | `scoped`, `wishlist_id`, `wishlists_count`, `members_count`, `items_count`, `reservations_count`, `deleted_wishlists_count`, `deleted_members_count`, `deleted_items_count`, `deleted_reservations_count` |
+| `wishlist_store_write` | `INFO` | Differential committed | `scoped`, `wishlist_id`, `wishlists_count`, `members_count`, `items_count`, `reservations_count`, `deleted_wishlists_count`, `deleted_members_count`, `deleted_items_count`, `deleted_reservations_count`, `deleted_share_access_count` |
 | `wishlist_repo_mutation` | `INFO` | Repository mutation | `entity`, `operation`, `entity_id` |
 | `wishlist_repo_batch_read` | `DEBUG` | Batched `IN (...)` read (`get_items_by_ids` entity `item`, `get_wishlist_headers_by_ids` entity `wishlist_header`, `list_user_memberships_by_wishlist_ids` entity `wishlist_member`) | `entity`, `requested_count`, `chunks_count`, `found_count` |
 | `reservation_cabinet_read` | `DEBUG` | Cabinet hydrated in `_cabinet_service` | `include_items`, `reservations_count`, `items_count`, `wishlists_count` |

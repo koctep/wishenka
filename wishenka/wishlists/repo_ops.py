@@ -1291,7 +1291,7 @@ class RepoWishlistOps:
 
     async def add_favorite(self, user: AuthenticatedUser, wishlist_id: int) -> WishlistFavorite:
         """Add a wishlist to user's favorites."""
-        wl = await self.repo.get_wishlist(wishlist_id)
+        wl = await self.repo.get_wishlist_header(wishlist_id)
         if wl is None or wl.status == WishlistStatus.DELETED:
             if wl is not None and wl.status == WishlistStatus.DELETED:
                 logger.warning(
@@ -1317,8 +1317,19 @@ class RepoWishlistOps:
                 },
             )
             raise ValueError("Cannot favorite own wishlist")
-        has_share = await self.repo.has_valid_share_access(
-            user.telegram_id, wishlist_id, wl.public_token
+        memberships = await self.repo.list_user_memberships_by_wishlist_ids(
+            user.telegram_id, [wishlist_id]
+        )
+        member = memberships.get(wl.id)
+        if member is not None and member not in wl.members:
+            member.wishlist = wl
+            wl.members.append(member)
+        has_share = (
+            False
+            if member is not None
+            else await self.repo.has_valid_share_access(
+                user.telegram_id, wishlist_id, wl.public_token
+            )
         )
         if not WishlistAccessPolicy.can_favorite(user, wl, has_share_access=has_share):
             logger.warning(
