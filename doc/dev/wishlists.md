@@ -245,7 +245,9 @@ rejected by the optional authentication dependency.
   The handler is `get_wishlist` on `WishlistReadRepo`. The favorite mark in that
   same response is `repo.is_favorite` inside the same read-only transaction.
 
-- `PATCH /api/wishlists/{id}`: Owner or admin updates an active list. The same
+- `PATCH /api/wishlists/{id}`: Owner or admin updates an active list (`update_wishlist`
+  route in `wishenka/web/routes/wishlists.py` delegates to
+  `service.update_wishlist(wishlist_id, user, **kwargs)`). The same
   name rule applies. A sent name goes through `normalize_wishlist_name`: `""`,
   `null`, spaces, or an invisible-only name is `wishlist_name_required`, and a
   name over 255 code points after the shared edge trim is `wishlist_name_too_long`.
@@ -253,8 +255,10 @@ rejected by the optional authentication dependency.
   already passes. Omitting `name` when the stored title is missing, blank, or
   invisible-only is `wishlist_name_required`. Omitting a stored name that is
   already over 255 code points is `wishlist_name_too_long`, not the required-name
-  failure. That check is `classify_stored_name` inside `update_wishlist`, before
-  any field is assigned. A stored empty name stays readable: `GET` returns
+  failure. That check is `classify_stored_name` inside `update_wishlist`, which
+  raises `WishlistNameContractError(failure)` before any field is assigned;
+  `execute` in `wishenka/web/routes/wishlists.py` maps `WishlistNameContractError`
+  to HTTP `422` via `stored_name_error_detail(exc.failure)`. A stored empty name stays readable: `GET` returns
   `name` `""`, and the next save must supply a real name. Opening a list does
   not rewrite the title. `description` and `event_title` again have no character
   ceiling; empty or spaces-only means unset. The domain service still accepts an
@@ -280,7 +284,9 @@ rejected by the optional authentication dependency.
   (`list_members` on `WishlistReadRepo`). The read-only transaction does not
   take the save lock.
 
-- `PATCH /api/wishlists/{id}/members/{user_id}/role`: Owner promotes or demotes a member.
+- `PATCH /api/wishlists/{id}/members/{user_id}/role`: Owner promotes or demotes a member
+  (`set_role` in `wishenka/web/routes/wishlists.py` delegates to
+  `service.set_member_role(wishlist_id, user, user_id, WishlistRole(body.role))`).
 
 - `DELETE /api/wishlists/{id}/members/{user_id}`: Owner or admin removes a member.
 
@@ -2063,12 +2069,16 @@ adapter:
 #### 2. Targeted Operations Adapter (`wishenka/wishlists/repo_ops.py`)
 `RepoWishlistOps(repo: WishlistRepository)` implements wishlist domain operations directly over
 targeted `WishlistRepository` queries without loading unrelated wishlists:
-- **Wishlist & Sharing**: `get_wishlist_by_id`, `create_wishlist`, `get_wishlist_view`,
-  `get_wishlist_by_public_token`, `get_wishlist_by_invite_token`, `archive_wishlist`,
-  `unarchive_wishlist`, `get_wishlist_or_none`, `classify_owner_delete`,
+- **Wishlist & Sharing**: `get_wishlist_by_id`, `create_wishlist`, `update_wishlist`,
+  `get_wishlist_view`, `get_wishlist_by_public_token`, `get_wishlist_by_invite_token`,
+  `archive_wishlist`, `unarchive_wishlist`, `get_wishlist_or_none`, `classify_owner_delete`,
   `delete_wishlist`, `list_deleted_wishlists`, `restore_deleted_wishlist`,
   `regenerate_public_token`, `regenerate_invite_token`.
-- **Members & Invites**: `add_member`, `remove_member`, `get_members`, `join_by_invite`.
+- **Members & Invites**: `add_member`, `remove_member`, `set_member_role`, `get_members`,
+  `join_by_invite`.
+  (`update_wishlist` and `set_member_role` are also in
+  `WishlistService._SHARED_REPOSITORY_METHODS`, forwarding to `RepoWishlistOps` when
+  store-backed and failing closed with `WishlistNotFoundError` when `_store` is `None`.)
 - **Items & Gifted View**: `add_wish_item`, `get_wish_item`, `list_wish_items`,
   `list_gifted_items`, `reorder_wish_items`, `archive_wish_item`, `restore_wish_item`.
 - **Favorites & History**: `add_favorite`, `remove_favorite`, `list_favorites`, `record_view`,
@@ -2567,6 +2577,7 @@ All domain exceptions inherit from `WishlistError` in
 WishlistError
 ├── PermissionDeniedError
 ├── WishlistNotFoundError
+├── WishlistNameContractError
 ├── WishlistArchivedError
 ├── WishlistDeletedError
 ├── WishlistRetentionExpiredError
@@ -2602,6 +2613,10 @@ WishlistError
 #### `WishlistArchivedError`
 - **Root Cause**: Attempted to add/edit items or create reservations on an archived list.
 - **Resolution**: Unarchive the wishlist via `unarchive_wishlist` prior to mutation.
+
+#### `WishlistNameContractError`
+- **Root Cause**: `update_wishlist` was called without `title` (omitted `name` in `PATCH /api/wishlists/{id}`) while the stored `wl.title` failed `classify_stored_name(wl.title)`.
+- **Resolution**: Supply a valid `name` in the `PATCH` payload. The route `execute` helper maps `WishlistNameContractError` to HTTP `422` (`stored_name_error_detail(exc.failure)`).
 
 #### `WishlistDeletedError`
 - **Root Cause**: Requested wishlist has been soft-deleted.

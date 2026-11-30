@@ -21,12 +21,12 @@ from wishenka.wishlists.exceptions import (
     PermissionDeniedError,
     WishlistArchivedError,
     WishlistDeletedError,
+    WishlistNameContractError,
     WishlistNotFoundError,
     WishlistRetentionExpiredError,
 )
 from wishenka.wishlists.models import Wishlist, WishlistRole, WishlistStatus
 from wishenka.wishlists.name_contract import (
-    classify_stored_name,
     coerce_optional_detail,
     coerce_wishlist_name,
     stored_name_error_detail,
@@ -147,6 +147,11 @@ async def execute[T](
         raise HTTPException(status_code=404, detail="Wishlist not found") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except WishlistNameContractError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=stored_name_error_detail(exc.failure),
+        ) from exc
     except WishlistArchivedError as exc:
         logger.warning(
             "Wishlist operation on archived list rejected: %s",
@@ -465,35 +470,11 @@ async def update_wishlist(
     request: Request, wishlist_id: int, body: WishlistInput, user: User, repo: WishlistRepo
 ) -> dict[str, Any]:
     async def action(service: Any) -> dict[str, Any]:
-        wl = await service.get_wishlist_by_id(wishlist_id)
-        require_member(wl, user, manager=True)
-        if wl.status != WishlistStatus.ACTIVE:
-            logger.warning(
-                "Wishlist update rejected: wishlist %s is archived",
-                wishlist_id,
-                extra={
-                    "event": "wishlist_archived_mutation_blocked",
-                    "wishlist_id": wishlist_id,
-                    "user_id": user.telegram_id,
-                },
-            )
-            raise HTTPException(status_code=409, detail="Wishlist is archived")
-        if "name" not in body.model_fields_set:
-            failure = classify_stored_name(wl.title)
-            if failure is not None:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail=stored_name_error_detail(failure),
-                )
-        before = (wl.title, wl.description, wl.event_title, wl.event_date)
-        for key, value in body.model_dump(exclude_unset=True).items():
-            setattr(
-                wl, "title" if key == "name" else key, value if key != "name" else (value or "")
-            )
-        if (wl.title, wl.description, wl.event_title, wl.event_date) != before:
-            wl.updated_at = datetime.now(UTC)
-            await service.repo.upsert_wishlist(wl)
-            await service.record_shared_event("list_updated", wl, None, user.telegram_id)
+        updates = body.model_dump(exclude_unset=True)
+        kwargs: dict[str, Any] = {}
+        for key, value in updates.items():
+            kwargs["title" if key == "name" else key] = value
+        wl = await service.update_wishlist(wishlist_id, user, **kwargs)
         logger.info(
             "Wishlist updated: id=%s by user=%s",
             wishlist_id,
@@ -873,9 +854,11 @@ async def set_role(
     repo: WishlistRepo,
 ) -> dict[str, str]:
     async def action(service: Any) -> dict[str, str]:
-        wl = await service.get_wishlist_by_id(wishlist_id)
-        require_member(wl, user, manager=True)
-        if wl.owner_id != user.telegram_id or user_id == wl.owner_id:
+        try:
+            member = await service.set_member_role(
+                wishlist_id, user, user_id, WishlistRole(body.role)
+            )
+        except PermissionDeniedError:
             logger.warning(
                 "Unauthorized role change attempt by user %s on wishlist %s for member %s",
                 user.telegram_id,
@@ -888,51 +871,22 @@ async def set_role(
                     "target_user_id": user_id,
                 },
             )
-            raise HTTPException(status_code=404, detail="Member not found")
-        if wl.status != WishlistStatus.ACTIVE:
-            logger.warning(
-                "Role change rejected: wishlist %s is archived",
-                wishlist_id,
-                extra={
-                    "event": "wishlist_archived_mutation_blocked",
-                    "wishlist_id": wishlist_id,
-                    "user_id": user.telegram_id,
-                },
-            )
-            raise HTTPException(status_code=409, detail="Wishlist is archived")
-        target = next((m for m in wl.members if m.user_id == user_id), None)
-        if target is None:
-            logger.warning(
-                "Role change failed: member %s not found on wishlist %s",
-                user_id,
-                wishlist_id,
-                extra={
-                    "event": "member_not_found",
-                    "wishlist_id": wishlist_id,
-                    "target_user_id": user_id,
-                },
-            )
-            raise HTTPException(status_code=404, detail="Member not found")
-        new_role = WishlistRole(body.role)
-        if target.role != new_role:
-            target.role = new_role
-            await service.record_shared_event("membership_changed", wl, None, user.telegram_id)
-            await service.repo.update_member_role(wishlist_id, user_id, new_role)
+            raise
         logger.info(
             "Member role updated: member %s role changed to %s on wishlist %s by user %s",
             user_id,
-            target.role.value,
+            member.role.value,
             wishlist_id,
             user.telegram_id,
             extra={
                 "event": "member_role_updated",
                 "wishlist_id": wishlist_id,
                 "target_user_id": user_id,
-                "new_role": target.role.value,
+                "new_role": member.role.value,
                 "actor_id": user.telegram_id,
             },
         )
-        return {"role": target.role.value}
+        return {"role": member.role.value}
 
     return await execute(request, action, repo=repo)
 

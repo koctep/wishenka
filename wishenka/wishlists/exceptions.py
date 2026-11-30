@@ -1,5 +1,9 @@
 """Domain exceptions for wishlists, roles, and reservations."""
 
+from __future__ import annotations
+
+from wishenka.wishlists.name_contract import NameFailure
+
 
 class WishlistError(Exception):
     """Base exception for all wishlist domain errors."""
@@ -140,3 +144,11 @@ class IdempotencyConflictError(WishlistError):
 
 class TokenCollision(Exception):
     """A generated capability was previously used for either access purpose."""
+
+
+class WishlistNameContractError(WishlistError):
+    """Raised when a stored wishlist title violates the name contract on partial update."""
+
+    def __init__(self, failure: NameFailure) -> None:
+        self.failure = failure
+        super().__init__(f"Wishlist name contract failed: {failure}")

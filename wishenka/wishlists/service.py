@@ -127,6 +127,7 @@ _READ_REPOSITORY_METHODS = frozenset(
     }
 )
 _REPOSITORY_REQUIRED = "Wishlist action requires the repository path"
+_UNSET: Any = object()
 _SHARED_REPOSITORY_METHODS = frozenset(
     {
         "create_wishlist",
@@ -135,6 +136,8 @@ _SHARED_REPOSITORY_METHODS = frozenset(
         "get_wishlist_by_invite_token",
         "add_member",
         "remove_member",
+        "set_member_role",
+        "update_wishlist",
         "archive_wishlist",
         "unarchive_wishlist",
         "classify_owner_delete",
@@ -739,6 +742,29 @@ class WishlistService:
         wishlist_id: int,
         actor: AuthenticatedUser,
     ) -> list[WishlistMember]:
+        """Fail closed. The repository path owns this wishlist action."""
+        raise WishlistNotFoundError(_REPOSITORY_REQUIRED)
+
+    async def set_member_role(
+        self,
+        wishlist_id: int,
+        actor: AuthenticatedUser,
+        user_id: int,
+        role: WishlistRole,
+    ) -> WishlistMember:
+        """Fail closed. The repository path owns this wishlist action."""
+        raise WishlistNotFoundError(_REPOSITORY_REQUIRED)
+
+    async def update_wishlist(
+        self,
+        wishlist_id: int,
+        actor: AuthenticatedUser,
+        *,
+        title: str | None = _UNSET,
+        description: str | None = _UNSET,
+        event_title: str | None = _UNSET,
+        event_date: datetime | None = _UNSET,
+    ) -> Wishlist:
         """Fail closed. The repository path owns this wishlist action."""
         raise WishlistNotFoundError(_REPOSITORY_REQUIRED)
 

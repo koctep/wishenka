@@ -189,6 +189,70 @@ async def _read_user_setting(
     )
 
 
+async def _resolve_live_reminder_content(
+    conn: AsyncConnection, row: Any
+) -> tuple[str, str | None] | None:
+    """Resolve live title and optional item title for an eligible reminder row."""
+    if row["kind"] == "birthday":
+        title = await conn.scalar(
+            text(
+                "SELECT b.label FROM birthday_entries b "
+                "JOIN users u ON u.telegram_id=b.owner_id "
+                "WHERE b.id=:id AND b.revision=:revision AND "
+                "b.deleted=0 AND u.telegram_id=:user"
+            ),
+            {"id": row["birthday_id"], "revision": row["revision"], "user": row["user_id"]},
+        )
+        if title is None:
+            return None
+        return str(title), None
+    result = (
+        (
+            await conn.execute(
+                text(
+                    "SELECT l.title,l.status,l.event_date,i.id AS item_id,"
+                    "i.title AS item_title "
+                    "FROM wl_lists l "
+                    "LEFT JOIN wl_items i ON i.id=:item AND i.wishlist_id=l.id "
+                    "WHERE l.id=:list AND l.status IN ('active','archived') "
+                    "AND (l.owner_id=:user OR EXISTS (SELECT 1 FROM wl_members m "
+                    "WHERE m.wishlist_id=l.id AND m.user_id=:user) OR "
+                    "(:kind='list' AND EXISTS (SELECT 1 FROM wl_favorites f "
+                    "WHERE f.wishlist_id=l.id AND f.user_id=:user)) OR "
+                    "EXISTS (SELECT 1 FROM wl_reservations r JOIN wl_items ri "
+                    "ON ri.id=r.wish_item_id WHERE ri.wishlist_id=l.id "
+                    "AND (:item=ri.id OR (:item IS NULL AND "
+                    ":kind IN ('list_archived','list_restored','list_updated'))) "
+                    "AND r.user_id=:user AND (r.status IN ('active','purchased') "
+                    "OR :kind='reservation_confirmation') "
+                    "AND (ri.recipient_user_id IS NULL OR ri.recipient_user_id<>:user) "
+                    "AND (l.is_collaborative=1 OR l.owner_id<>:user)))"
+                ),
+                {
+                    "item": row["item_id"],
+                    "list": row["list_id"],
+                    "user": row["user_id"],
+                    "kind": row["kind"],
+                },
+            )
+        )
+        .mappings()
+        .first()
+    )
+    if result is None or (row["item_id"] is not None and result["item_id"] is None):
+        return None
+    if row["kind"] == "list":
+        if result["status"] != "active":
+            return None
+        try:
+            if utc_event_date(str(result["event_date"])).isoformat() != row["event_date"]:
+                return None
+        except ValueError:
+            return None
+    item_title = str(result["item_title"]) if result["item_title"] is not None else None
+    return str(result["title"]), item_title
+
+
 async def claim_reminder(
     store: TransactionalStore, now: int, lease: int, global_limit: int, chat_interval: int
 ) -> Reminder | None:
@@ -224,7 +288,6 @@ async def claim_reminder(
             .all()
         )
         for row in rows:
-            is_change = row["kind"] not in ("list", "birthday")
             category = _event_category(row["kind"])
             if not await _event_authorized(conn, row):
                 await conn.execute(
@@ -245,94 +308,7 @@ async def claim_reminder(
                 {"user": row["user_id"]},
             )
             setting = await _read_user_setting(conn, row["user_id"], row["kind"], category)
-            title = None
-            item_title = None
-            if row["kind"] == "birthday":
-                birthday = (
-                    (
-                        await conn.execute(
-                            text(
-                                "SELECT b.label FROM birthday_entries b JOIN users u ON "
-                                "u.telegram_id=b.owner_id "
-                                "WHERE b.id=:id AND b.revision=:revision AND b.deleted=0 "
-                                "AND u.telegram_id=:user"
-                            ),
-                            {
-                                "id": row["birthday_id"],
-                                "revision": row["revision"],
-                                "user": row["user_id"],
-                            },
-                        )
-                    )
-                    .mappings()
-                    .first()
-                )
-                title = birthday["label"] if birthday else None
-            elif is_change:
-                item = (
-                    (
-                        await conn.execute(
-                            text(
-                                "SELECT l.title AS list_title,i.title AS "
-                                "item_title FROM wl_lists l "
-                                "LEFT JOIN wl_items i ON i.wishlist_id=l.id AND i.id=:item "
-                                "WHERE l.id=:list AND l.status IN ('active','archived') "
-                                "AND (:item IS NULL OR i.id IS NOT NULL) "
-                                "AND (l.owner_id=:user OR EXISTS (SELECT 1 FROM wl_members m "
-                                "WHERE m.wishlist_id=l.id AND m.user_id=:user) OR "
-                                "EXISTS (SELECT 1 FROM wl_reservations r JOIN wl_items ri "
-                                "ON ri.id=r.wish_item_id WHERE ri.wishlist_id=l.id "
-                                "AND (:item=ri.id OR (:item IS NULL AND "
-                                ":kind IN ('list_archived','list_restored','list_updated'))) "
-                                "AND r.user_id=:user AND (r.status IN ('active','purchased') "
-                                "OR :kind='reservation_confirmation') "
-                                "AND (ri.recipient_user_id IS NULL OR ri.recipient_user_id<>:user) "
-                                "AND (l.is_collaborative=1 OR l.owner_id<>:user)))"
-                            ),
-                            {
-                                "list": row["list_id"],
-                                "item": row["item_id"],
-                                "user": row["user_id"],
-                                "kind": row["kind"],
-                            },
-                        )
-                    )
-                    .mappings()
-                    .first()
-                )
-                title = item["list_title"] if item else None
-                item_title = item["item_title"] if item else None
-            else:
-                wl = (
-                    (
-                        await conn.execute(
-                            text(
-                                "SELECT l.title,l.event_date FROM wl_lists l WHERE "
-                                "l.id=:id AND l.status='active' "
-                                "AND (l.owner_id=:user OR EXISTS "
-                                "(SELECT 1 FROM wl_members m WHERE m.wishlist_id=l.id AND "
-                                "m.user_id=:user) OR EXISTS "
-                                "(SELECT 1 FROM wl_favorites f WHERE f.wishlist_id=l.id "
-                                "AND f.user_id=:user))"
-                            ),
-                            {
-                                "id": row["list_id"],
-                                "date": row["event_date"],
-                                "user": row["user_id"],
-                            },
-                        )
-                    )
-                    .mappings()
-                    .first()
-                )
-                try:
-                    date_matches = bool(
-                        wl
-                        and utc_event_date(str(wl["event_date"])).isoformat() == row["event_date"]
-                    )
-                except ValueError:
-                    date_matches = False
-                title = wl["title"] if date_matches and wl else None
+            content = await _resolve_live_reminder_content(conn, row)
             if row["list_id"] is not None:
                 override = await conn.scalar(
                     text(
@@ -346,7 +322,7 @@ async def claim_reminder(
             if (
                 not dest
                 or setting == 0
-                or title is None
+                or content is None
                 or (row["kind"] == "reservation_confirmation" and setting != 1)
             ):
                 await conn.execute(
@@ -358,6 +334,7 @@ async def claim_reminder(
                 )
                 skipped.append((int(row["id"]), str(row["kind"]), "ineligible"))
                 continue
+            title, item_title = content
             if not await reserve_permit(
                 conn, int(dest["chat_id"]), now, global_limit, chat_interval
             ):
@@ -439,76 +416,14 @@ async def refresh_reminder(store: TransactionalStore, claim: Reminder, now: int)
             datetime.fromtimestamp(now, UTC).date().isoformat()
         ):
             return None
-        if row["kind"] == "birthday":
-            title = await conn.scalar(
-                text(
-                    "SELECT b.label FROM birthday_entries b "
-                    "JOIN users u ON u.telegram_id=b.owner_id "
-                    "WHERE b.id=:id AND b.revision=:revision AND "
-                    "b.deleted=0 AND u.telegram_id=:user"
-                ),
-                {"id": row["birthday_id"], "revision": row["revision"], "user": row["user_id"]},
-            )
-            if title is None:
-                return None
-            resolved_locale = _normalize_row_locale(raw_row_locale, channel="reminder_refresh")
-            return replace(
-                claim,
-                body=_render(row["kind"], str(title), None, row["event_date"], resolved_locale),
-            )
-        result = (
-            (
-                await conn.execute(
-                    text(
-                        "SELECT l.title,l.status,l.event_date,i.id AS item_id,"
-                        "i.title AS item_title "
-                        "FROM wl_lists l "
-                        "LEFT JOIN wl_items i ON i.id=:item AND i.wishlist_id=l.id "
-                        "WHERE l.id=:list AND l.status IN ('active','archived') "
-                        "AND (l.owner_id=:user OR EXISTS (SELECT 1 FROM wl_members m "
-                        "WHERE m.wishlist_id=l.id AND m.user_id=:user) OR "
-                        "(:kind='list' AND EXISTS (SELECT 1 FROM wl_favorites f "
-                        "WHERE f.wishlist_id=l.id AND f.user_id=:user)) OR "
-                        "EXISTS (SELECT 1 FROM wl_reservations r JOIN wl_items ri "
-                        "ON ri.id=r.wish_item_id WHERE ri.wishlist_id=l.id "
-                        "AND (:item=ri.id OR (:item IS NULL AND "
-                        ":kind IN ('list_archived','list_restored','list_updated'))) "
-                        "AND r.user_id=:user AND (r.status IN ('active','purchased') "
-                        "OR :kind='reservation_confirmation') "
-                        "AND (ri.recipient_user_id IS NULL OR ri.recipient_user_id<>:user) "
-                        "AND (l.is_collaborative=1 OR l.owner_id<>:user)))"
-                    ),
-                    {
-                        "item": row["item_id"],
-                        "list": row["list_id"],
-                        "user": row["user_id"],
-                        "kind": row["kind"],
-                    },
-                )
-            )
-            .mappings()
-            .first()
-        )
-        if result is None or (row["item_id"] is not None and result["item_id"] is None):
+        content = await _resolve_live_reminder_content(conn, row)
+        if content is None:
             return None
-        if row["kind"] == "list":
-            if result["status"] != "active":
-                return None
-            try:
-                if utc_event_date(str(result["event_date"])).isoformat() != row["event_date"]:
-                    return None
-            except ValueError:
-                return None
+        title, item_title = content
         resolved_locale = _normalize_row_locale(raw_row_locale, channel="reminder_refresh")
         return replace(
             claim,
-            body=_render(
-                row["kind"],
-                str(result["title"]),
-                result["item_title"],
-                row["event_date"],
-                resolved_locale,
-            ),
+            body=_render(row["kind"], title, item_title, row["event_date"], resolved_locale),
         )
 
     return await store.transaction(work)

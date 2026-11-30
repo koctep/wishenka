@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import secrets
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import wishenka.wishlists.retention as retention
 from wishenka.auth.models import AuthenticatedUser
@@ -19,6 +20,7 @@ from wishenka.wishlists.exceptions import (
     TokenCollision,
     WishlistArchivedError,
     WishlistDeletedError,
+    WishlistNameContractError,
     WishlistNotFoundError,
     WishlistRetentionExpiredError,
 )
@@ -35,6 +37,7 @@ from wishenka.wishlists.models import (
     WishlistStatus,
     WishlistTimeType,
 )
+from wishenka.wishlists.name_contract import classify_stored_name
 from wishenka.wishlists.policy import WishlistAccessPolicy
 from wishenka.wishlists.repository import WishlistRepository
 from wishenka.wishlists.schemas import (
@@ -50,6 +53,7 @@ logger = logging.getLogger("wishenka.wishlists")
 
 DEFAULT_INVITE_TTL = timedelta(days=7)
 _TOKEN_ATTEMPTS = 5
+_UNSET: Any = object()
 
 
 class RepoWishlistOps:
@@ -408,6 +412,109 @@ class RepoWishlistOps:
         if not (ctx.is_owner or ctx.is_admin or ctx.is_member):
             raise PermissionDeniedError("Actor cannot view members")
         return list(wl.members)
+
+    async def update_wishlist(
+        self,
+        wishlist_id: int,
+        actor: AuthenticatedUser,
+        *,
+        title: str | None = _UNSET,
+        description: str | None = _UNSET,
+        event_title: str | None = _UNSET,
+        event_date: datetime | None = _UNSET,
+    ) -> Wishlist:
+        """Update wishlist metadata, enforcing manager access, active status, and name contract."""
+        wl = await self.get_wishlist_by_id(wishlist_id)
+        ctx = WishlistAccessPolicy.resolve_context(actor, wl)
+        if not (ctx.is_owner or ctx.is_admin):
+            raise PermissionDeniedError("Actor cannot update wishlist")
+        self._ensure_wishlist_active(wl)
+        if title is _UNSET:
+            failure = classify_stored_name(wl.title)
+            if failure is not None:
+                raise WishlistNameContractError(failure)
+        before = (wl.title, wl.description, wl.event_title, wl.event_date)
+        if title is not _UNSET:
+            wl.title = title or ""
+        if description is not _UNSET:
+            wl.description = description
+        if event_title is not _UNSET:
+            wl.event_title = event_title
+        if event_date is not _UNSET:
+            wl.event_date = event_date
+        if (wl.title, wl.description, wl.event_title, wl.event_date) != before:
+            wl.updated_at = datetime.now(UTC)
+            await self.repo.upsert_wishlist(wl)
+            await self.record_shared_event("list_updated", wl, None, actor.telegram_id)
+        logger.info(
+            "Wishlist updated: id=%s by user=%s",
+            wishlist_id,
+            actor.telegram_id,
+            extra={
+                "event": "wishlist_updated",
+                "wishlist_id": wishlist_id,
+                "user_id": actor.telegram_id,
+            },
+        )
+        return wl
+
+    async def set_member_role(
+        self,
+        wishlist_id: int,
+        actor: AuthenticatedUser,
+        user_id: int,
+        role: WishlistRole,
+    ) -> WishlistMember:
+        """Change a collaborator's role, enforcing owner-only access and active status."""
+        wl = await self.get_wishlist_by_id(wishlist_id)
+        ctx = WishlistAccessPolicy.resolve_context(actor, wl)
+        if not ctx.is_owner or user_id == wl.owner_id:
+            logger.warning(
+                "Unauthorized role change attempt by user %s on wishlist %s for member %s",
+                actor.telegram_id,
+                wishlist_id,
+                user_id,
+                extra={
+                    "event": "role_change_denied",
+                    "wishlist_id": wishlist_id,
+                    "actor_id": actor.telegram_id,
+                    "target_user_id": user_id,
+                },
+            )
+            raise PermissionDeniedError("Actor cannot change member role")
+        self._ensure_wishlist_active(wl)
+        target = next((m for m in wl.members if m.user_id == user_id), None)
+        if target is None:
+            logger.warning(
+                "Role change failed: member %s not found on wishlist %s",
+                user_id,
+                wishlist_id,
+                extra={
+                    "event": "member_not_found",
+                    "wishlist_id": wishlist_id,
+                    "target_user_id": user_id,
+                },
+            )
+            raise WishlistNotFoundError("Member not found")
+        if target.role != role:
+            target.role = role
+            await self.record_shared_event("membership_changed", wl, None, actor.telegram_id)
+            await self.repo.update_member_role(wishlist_id, user_id, role)
+        logger.info(
+            "Member role updated: member %s role changed to %s on wishlist %s by user %s",
+            user_id,
+            target.role.value,
+            wishlist_id,
+            actor.telegram_id,
+            extra={
+                "event": "member_role_updated",
+                "wishlist_id": wishlist_id,
+                "target_user_id": user_id,
+                "new_role": target.role.value,
+                "actor_id": actor.telegram_id,
+            },
+        )
+        return target
 
     async def archive_wishlist(self, wishlist_id: int, actor: AuthenticatedUser) -> Wishlist:
         """Archive an active wishlist."""

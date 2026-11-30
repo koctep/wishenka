@@ -207,7 +207,12 @@ Five Alembic revisions extend the wishlist database schema for notifications, re
 4. **Two-phase live verification (`claim` + `refresh` before send):**
    - Both `NoticeStore.claim_next` / `NoticeStore.refresh_claim` and
      `claim_reminder` / `refresh_reminder` verify live database state inside `BEGIN IMMEDIATE`
-     transactions before claiming and again immediately before calling `NoticeSender.send`:
+     transactions before claiming and again immediately before calling `NoticeSender.send`.
+     In `wishenka/notices/reminders.py`, both `claim_reminder` and `refresh_reminder` share
+     `_resolve_live_reminder_content(conn, row)` to check live eligibility (`birthday_entries`
+     revision/active state for `kind == "birthday"`, or `wl_lists` / `wl_items` / `wl_members` /
+     `wl_favorites` / `wl_reservations` with recipient exclusion for list/item reminders) and
+     return `(title, item_title)` or `None`:
      - The user must have an active `bot_destinations` row (`active = 1`).
      - If `requires_membership = 1`, the user must still be in `wl_members` for `list_id`.
      - For `gift_received`, `receipt_reverted`, and `receipt_increased`, the list must not be
@@ -728,10 +733,6 @@ WISHENKA_TELEGRAM_SMOKE_INVALID_CHAT_ID="-1" \
 
 ## Known Limitations and Follow-up Tasks
 
-- **[WISHENKA-184](https://pypost.atlassian.net/browse/WISHENKA-184):** Extract the duplicated
-  live-eligibility SQL in `claim_reminder` and `refresh_reminder` into a shared helper, and move
-  `update_wishlist` / `set_role` domain mutations from `wishenka/web/routes/wishlists.py` into
-  public `WishlistService` methods.
 - **[WISHENKA-35](https://pypost.atlassian.net/browse/WISHENKA-35):** Account deletion and
   personal-data erasure must include `bot_destinations`, `birthday_entries`, `birthday_input`,
   `reminder_outbox`, `notice_receipt_keys`, and chat-scoped `notice_rate_slots`.
