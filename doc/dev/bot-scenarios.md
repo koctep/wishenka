@@ -189,9 +189,10 @@ also check dispatcher error handling and actual Uvicorn access output. The full 
 `make check PYTEST_JOBS=4`.
 
 `tests/test_bot_entry_repro.py::test_anonymous_public_api_does_not_disclose_reservations`
-still asserts the old `/view` body: no `available_quantity`. That test currently errors on a
-pre-existing circular import (`WishlistStore` while `wishenka.wishlists.store` is loading).
-It does not assert the giver payload.
+verifies the anonymous public `/view` giver projection: aggregate `available_quantity` updates on
+reservation while individual `reservations` details stay hidden and giver-scoped fields remain
+empty (`is_reserved_by_me` is `False`, `my_reservation_id` is `None`, `my_reserved_quantity` is
+`0`, `my_reservation_status` is `None`).
 
 ## Troubleshooting
 

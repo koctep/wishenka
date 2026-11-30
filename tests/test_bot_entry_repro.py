@@ -158,7 +158,7 @@ def test_shared_link_hides_reservation_from_recipient(
 def test_anonymous_public_api_does_not_disclose_reservations(
     seed_wishlist: Callable[..., Seeded], wishlist_server: BrowserServer
 ) -> None:
-    """An unidentified recipient gets the same public response before and after reservation."""
+    """An anonymous visitor sees updated availability without individual reservation details."""
     import httpx
 
     seeded = seed_wishlist(["Surprise gift"])
@@ -183,6 +183,8 @@ def test_anonymous_public_api_does_not_disclose_reservations(
         assert "reservations" not in item
         assert item["is_reserved_by_me"] is False
         assert item["my_reservation_id"] is None
+        assert item["my_reserved_quantity"] == 0
+        assert item["my_reservation_status"] is None
         assert item["available_quantity"] == before_item["available_quantity"] - 1
 
         giver = api.get(path, headers={"Authorization": f"Bearer {seeded.viewer_token}"})
