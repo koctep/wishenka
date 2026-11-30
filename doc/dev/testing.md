@@ -267,7 +267,7 @@ confinement есть только в `BrowserCheck.message` и не выводи
 
 | Файл | Назначение |
 | --- | --- |
-| `tests/browser_cdp.py` | Собственный драйвер на `websockets.sync` без потоков: один читатель событий. `CdpBrowser` (запуск Chromium с временным профилем, `new_page(..., use_real_htmx=False)`, `stop`: terminate, `wait(5)`, kill) и `CdpPage` (навигация, `set_bearer`, `set_cookie` через `Network.setCookie`, `evaluate`, `wait_for`, клик, клавиши включая `Tab` и `Shift+Tab`, мышь и нативный drag-and-drop через `Input.setInterceptDrags`, касания с несколькими пальцами, `snapshot`, `screenshot`). Ожидания ограничены по времени; `PageWaitTimeout` наследует `AssertionError`. |
+| `tests/browser_cdp.py` | Собственный драйвер на `websockets.sync` без потоков: один читатель событий. `CdpBrowser` (запуск Chromium с временным профилем, `new_page(..., use_real_htmx=False)`, `stop`: terminate, `wait(5)`, kill) и `CdpPage` (навигация, `set_extra_headers` через `Network.setExtraHTTPHeaders`, `set_bearer`, `set_cookie` через `Network.setCookie`, `evaluate`, `wait_for`, клик, клавиши включая `Tab` и `Shift+Tab`, мышь и нативный drag-and-drop через `Input.setInterceptDrags`, касания с несколькими пальцами, `snapshot`, `screenshot`). Ожидания ограничены по времени; `PageWaitTimeout` наследует `AssertionError`. |
 | `tests/browser_helpers.py` | Общие помощники модулей: `Seeded`, селекторы (`card`, `summary`, `title`, `handle`), `assert_order`, `assert_cards`, `assert_clean_console`, `assert_gesture_clean`, `begin_touch_drag`, `wait_suppression_window_over` и др.; для диалога получения (WISHENKA-24) добавлены `record_receipt`, `archive_item_rest`, `open_receipt_dialog`, `posts_to`, `scroll_to`. |
 | `tests/browser_assets/htmx_stub.js` | Офлайн-заглушка htmx (собственный код): только `htmx.ajax`; расширена в WISHENKA-24 (раздел «Диалог получения (WISHENKA-24)»). |
 | `tests/conftest.py` | Фикстуры (ниже). |
@@ -284,10 +284,13 @@ confinement есть только в `BrowserCheck.message` и не выводи
   остановка ограничена по времени (`SERVER_STOP_TIMEOUT`).
 - `seed_wishlist(titles, *, quantities=None)`: фабрика, создаёт список и желания через REST (httpx);
   возвращает `Seeded` с идентификаторами и токенами.
-- `wishlist_page(seeded, *, as_user="owner" | "viewer", viewport=(412, 800), auth_mode="bearer" | "cookie", use_real_htmx=False)` и
-  `share_page(seeded, *, as_user=None | "viewer", viewport=(412, 800))`: фабрики, открывают вкладку
-  и страницу; при `auth_mode="cookie"` выставляется `HttpOnly`, `SameSite=Lax` cookie `session_id`
-  через `CdpPage.set_cookie(...)` вместо заголовка `Bearer`, а при `use_real_htmx=True` отдаются
+- `wishlist_page(seeded, *, as_user="owner" | "viewer", viewport=(412, 800), accept_language=None, auth_mode="bearer" | "cookie", use_real_htmx=False)` и
+  `share_page(seeded, *, as_user=None | "viewer", viewport=(412, 800), accept_language=None)`: фабрики
+  (через общий helper `_open_page`), открывают вкладку и страницу; при `auth_mode="cookie"`
+  выставляется `HttpOnly`, `SameSite=Lax` cookie с именем `Settings().session_cookie_name` (по
+  умолчанию `session_id`) через `CdpPage.set_cookie(...)` вместо заголовка `Bearer`, а при
+  передаче `accept_language` заголовок `Accept-Language` выставляется во всех режимах (`bearer`,
+  `cookie` и анонимном через `CdpPage.set_extra_headers(...)`); при `use_real_htmx=True` отдаются
   вендорные файлы `htmx@1.9.12` вместо заглушки; касания включаются вызовом `page.enable_touch()`.
 - `_browser_pages` (тест): закрывает вкладки; при падении пишет диагностику (см. ниже).
 
@@ -410,7 +413,7 @@ pytest.mark.browser]`) содержит офлайн smoke-тест `test_real_h
 - **Инициализация страницы (`tests/conftest.py` и `tests/browser_cdp.py`):**
   `wishlist_page(seeded, auth_mode="cookie", use_real_htmx=True)` открывает вкладку через
   `CdpBrowser.new_page(viewport, use_real_htmx=True)`, выставляет `HttpOnly` / `SameSite=Lax`
-  cookie `session_id` через `CdpPage.set_cookie("session_id", token, url)` (`Network.setCookie`)
+  cookie с именем `Settings().session_cookie_name` (по умолчанию `session_id`) через `CdpPage.set_cookie(...)` (`Network.setCookie`)
   вместо `Authorization: Bearer`, а локальный сервер `wishlist_server` настроен с
   `application_origin=f"http://127.0.0.1:{port}"`, чтобы `BrowserSecurityMiddleware` принимал
   заголовок `Origin` от Chromium.

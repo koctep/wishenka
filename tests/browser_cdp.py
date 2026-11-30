@@ -20,7 +20,7 @@ import shutil
 import signal
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -175,13 +175,17 @@ class CdpPage:
             {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
         )
 
+    def set_extra_headers(self, headers: Mapping[str, str]) -> None:
+        """Set extra HTTP headers on the tab via ``Network.setExtraHTTPHeaders``."""
+        self._send("Network.enable")
+        self._send("Network.setExtraHTTPHeaders", {"headers": dict(headers)})
+
     def set_bearer(self, token: str, *, accept_language: str | None = None) -> None:
         """Send ``Authorization: Bearer <token>`` (and optional Accept-Language) on the tab."""
-        self._send("Network.enable")
         headers = {"Authorization": f"Bearer {token}"}
         if accept_language:
             headers["Accept-Language"] = accept_language
-        self._send("Network.setExtraHTTPHeaders", {"headers": headers})
+        self.set_extra_headers(headers)
 
     def clear_cookies(self) -> None:
         """Drop every cookie of the shared browser profile (cookies ignore the server port)."""

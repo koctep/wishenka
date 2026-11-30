@@ -330,14 +330,20 @@ def _open_page(
     auth_mode: Literal["bearer", "cookie"] = "bearer",
     use_real_htmx: bool = False,
 ) -> CdpPage:
+    from wishenka.config import Settings
+
     browser.ensure_alive()
     page = browser.new_page(viewport, use_real_htmx=use_real_htmx)
     pages.append(page)
     if token is not None:
         if auth_mode == "cookie":
-            page.set_cookie("session_id", token, url)
+            page.set_cookie(Settings().session_cookie_name, token, url)
+            if accept_language:
+                page.set_extra_headers({"Accept-Language": accept_language})
         else:
             page.set_bearer(token, accept_language=accept_language)
+    elif accept_language:
+        page.set_extra_headers({"Accept-Language": accept_language})
     page.navigate(url)
     return page
 
@@ -348,10 +354,11 @@ def wishlist_page(
 ) -> Callable[..., CdpPage]:
     """Factory ``wishlist_page(seeded, *, as_user="owner", viewport=(412, 800)) -> CdpPage``.
 
-    Opens ``/web/wishlists/<id>`` in a fresh tab with the Bearer token (or ``session_id`` cookie
-    when ``auth_mode="cookie"``) of ``as_user`` (``"owner"`` or ``"viewer"``), offline stubs (or
-    vendored real htmx when ``use_real_htmx=True``) for the three external scripts and touch
-    emulation disabled (tests call ``CdpPage.enable_touch`` when needed).
+    Opens ``/web/wishlists/<id>`` in a fresh tab with the Bearer token (or the
+    ``Settings.session_cookie_name`` cookie when ``auth_mode="cookie"``) of ``as_user``
+    (``"owner"`` or ``"viewer"``), offline stubs (or vendored real htmx when ``use_real_htmx=True``)
+    for the three external scripts and touch emulation disabled (tests call
+    ``CdpPage.enable_touch`` when needed).
     """
 
     def factory(
