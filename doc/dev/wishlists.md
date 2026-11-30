@@ -120,6 +120,16 @@ the list through `run_repository_read`.
   `_SHARED_REPOSITORY_METHODS` calls the same name on `RepoWishlistOps` inside
   `run_repository` (`BEGIN IMMEDIATE`, then commit and flush). The wrapper does
   not enter `execute` or `_write`. The seven openings are not in that set.
+- **Shared-method contract tests**: `tests/test_wishenka_350_delegation.py` keeps an explicit
+  case for every name in `_SHARED_REPOSITORY_METHODS` and checks that both service and repository
+  methods are coroutines. A store-backed call must enter the real matching repository method and
+  propagate its result or domain exception. The suite also checks fail-closed behavior without a
+  store, default invite TTL forwarding, and sensitivity to an exposed fail-closed stub. Most cases
+  use missing records to test delegation; separate domain tests cover successful business flows.
+  When the shared method set changes, update `CASES` with valid arguments and expected outcomes,
+  then run `make test PYTEST_JOBS=0 PYTEST_ARGS=tests/test_wishenka_350_delegation.py`. An inventory
+  mismatch means the explicit cases and the shared method set have diverged. These tests require
+  no external service or additional configuration.
 - **In-memory fail closed**: when `_store` is `None`, shared methods and the
   six openings other than `is_favorite` log `wishlist_repository_path_required`
   (`WARNING`, field `operation` only) and raise `WishlistNotFoundError`.
