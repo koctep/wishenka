@@ -935,10 +935,18 @@ flowchart TD
   `WishlistService` forwards the same names through `run_repository`. An
   in-memory service fail-closes those names. `record_view` loads
   `get_wishlist_header` on that write transaction. The header read writes
-  nothing. A missing or deleted list does not load membership. A non-deleted
-  list loads this person's membership before the permission check. Neither
-  path reads `wl_items` or `wl_reservations`. A successful header load adds
-  no new log. Listing and clearing stay on the visit-and-summary path above.
+  nothing. A missing or deleted list does not load membership. For a
+  non-deleted list, `RepoWishlistOps.record_view` checks
+  `user_exists(user.telegram_id)` before loading membership,
+  `has_valid_share_access`, and `WishlistAccessPolicy.can_view_history`; if the
+  visitor has no `users` row, it emits `view_history_user_missing` (`WARNING`,
+  `wishlist_id`, `user_id`) and raises `WishlistNotFoundError` instead of
+  falling through to `view_history_access_denied` when `wl_share_access` is
+  absent (while `GET /share/{public_token}` suppresses `WishlistNotFoundError`
+  via `record_share_view_if_authenticated` and stays HTTP 200). When the user
+  row exists, it loads this person's membership before the permission check.
+  Neither path reads `wl_items` or `wl_reservations`. A successful header load
+  adds no new log. Listing and clearing stay on the visit-and-summary path above.
 - **Opening history (WISHENKA-325)**: `RepoWishlistOps.get_history` loads the
   capped visit list with `list_view_history`. When that list is empty it
   writes `view_history_listed` and returns without either batch. Otherwise
@@ -1002,6 +1010,17 @@ flowchart TD
   - `test_service_in_memory_history_and_remove_member_fail_closed`: verifies
     `WishlistService.in_memory()` raises `WishlistNotFoundError` for
     `record_view`, `get_history`, and `remove_member`.
+- **Missing-user view-history skip tests (WISHENKA-351)**:
+  [`tests/test_wishenka_75_user_fk_cascade.py`](../../tests/test_wishenka_75_user_fk_cascade.py)
+  locks the missing-user skip contract when a visitor has no `users` row:
+  - `test_rejects_wishlist_user_links_for_nonexistent_user`: verifies
+    `service.record_view` raises `WishlistNotFoundError`, emits one
+    `view_history_user_missing` warning log (`wishlist_id`, `user_id`), and
+    persists zero `wl_view_history` rows.
+  - `test_share_page_returns_200_and_skips_history_for_missing_user`: verifies
+    `GET /share/{public_token}` for an authenticated visitor without a `users`
+    row returns HTTP 200, emits `view_history_user_missing` (`wishlist_id`,
+    `user_id`), and persists zero `wl_view_history` rows.
 
 #### Usage
 
@@ -1623,11 +1642,17 @@ async def record_view(
   Denied calls raise `WishlistNotFoundError` and do not upsert.
 - **Load**: Stays on the write transaction. `get_wishlist_header` reads the
   `wl_lists` row only, writes nothing, and logs nothing. A missing or deleted
-  list does not load membership. A non-deleted list loads this person's
-  membership (`list_user_memberships_by_wishlist_ids`) before
-  `has_valid_share_access` and `can_view_history`, because the permission
-  needs that row. The read does not touch `wl_items` or `wl_reservations`.
-  A successful header load adds no new log.
+  list does not load membership. For a non-deleted list,
+  `RepoWishlistOps.record_view` checks `user_exists(user.telegram_id)` before
+  `list_user_memberships_by_wishlist_ids`, `has_valid_share_access`, and
+  `WishlistAccessPolicy.can_view_history`; if the `users` row is absent, it
+  logs `view_history_user_missing` and raises `WishlistNotFoundError` without
+  querying membership/share access or emitting `view_history_access_denied`
+  (while `GET /share/{public_token}` suppresses `WishlistNotFoundError` and
+  stays HTTP 200). Otherwise it loads this person's membership before
+  `has_valid_share_access` and `can_view_history`, because the permission needs
+  that row. The read does not touch `wl_items` or `wl_reservations`. A
+  successful header load adds no new log.
 - **Deduplication**: A previous row for this user and wishlist keeps its id,
   updates `viewed_at`, and receives a new `recorded_seq`, so the repeat is the
   newest recording.

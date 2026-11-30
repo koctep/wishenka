@@ -53,8 +53,30 @@ async def test_rejects_wishlist_user_links_for_nonexistent_user(
             await service.get_wishlist_by_public_token(wl.public_token, ghost_user)
             with pytest.raises(WishlistNotFoundError):
                 await service.add_favorite(user=ghost_user, wishlist_id=wl.id)
-            with pytest.raises(WishlistNotFoundError):
+
+            caplog.clear()
+            with (
+                caplog.at_level(logging.WARNING, logger="wishenka.wishlists"),
+                pytest.raises(WishlistNotFoundError),
+            ):
                 await service.record_view(user=ghost_user, wishlist_id=wl.id)
+
+            missing_user_logs = [
+                rec
+                for rec in caplog.records
+                if getattr(rec, "event", None) == "view_history_user_missing"
+            ]
+            assert len(missing_user_logs) == 1
+            assert getattr(missing_user_logs[0], "wishlist_id", None) == wl.id
+            assert getattr(missing_user_logs[0], "user_id", None) == NONEXISTENT_USER_ID
+            assert (
+                sql_rows(
+                    db,
+                    "SELECT user_id, wishlist_id FROM wl_view_history WHERE user_id = ?",
+                    (NONEXISTENT_USER_ID,),
+                )
+                == []
+            )
 
             caplog.clear()
             with (
@@ -478,4 +500,43 @@ async def test_account_deletion_service_end_to_end_cascade(
                 (GIFTER_ID,),
             )[0]["cnt"]
             == 1
+        )
+
+
+async def test_share_page_returns_200_and_skips_history_for_missing_user(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """GET /share/{public_token} must return 200 and skip history when user row is missing."""
+    with app_env(tmp_path, "share-missing-user.db") as (client, sessions, app):
+        await app.state.user_store.upsert_user(TelegramUser(id=OWNER_ID, first_name="Owner"))
+        db = Path(db_path_of(app))
+
+        async with open_store(db) as store:
+            wl = await WishlistService(store).create_wishlist(owner=OWNER, title="Shared List")
+
+        token = sessions.create_token(NONEXISTENT_USER_ID, "Ghost")
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="wishenka.wishlists"):
+            response = client.get(
+                f"/share/{wl.public_token}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 200
+        missing_user_logs = [
+            rec
+            for rec in caplog.records
+            if getattr(rec, "event", None) == "view_history_user_missing"
+        ]
+        assert len(missing_user_logs) == 1
+        assert getattr(missing_user_logs[0], "wishlist_id", None) == wl.id
+        assert getattr(missing_user_logs[0], "user_id", None) == NONEXISTENT_USER_ID
+        assert (
+            sql_rows(
+                db,
+                "SELECT user_id, wishlist_id FROM wl_view_history WHERE user_id = ?",
+                (NONEXISTENT_USER_ID,),
+            )
+            == []
         )

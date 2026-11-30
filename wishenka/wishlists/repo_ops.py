@@ -1385,6 +1385,17 @@ class RepoWishlistOps:
                     },
                 )
             raise WishlistNotFoundError(f"Wishlist {wishlist_id} not found")
+        if not await self.repo.user_exists(user.telegram_id):
+            logger.warning(
+                "View history record skipped: user %s is not stored",
+                user.telegram_id,
+                extra={
+                    "event": "view_history_user_missing",
+                    "wishlist_id": wishlist_id,
+                    "user_id": user.telegram_id,
+                },
+            )
+            raise WishlistNotFoundError(f"Wishlist {wishlist_id} not found")
         memberships = await self.repo.list_user_memberships_by_wishlist_ids(
             user.telegram_id, [wishlist_id]
         )
@@ -1402,17 +1413,6 @@ class RepoWishlistOps:
                 user.telegram_id,
                 extra={
                     "event": "view_history_access_denied",
-                    "wishlist_id": wishlist_id,
-                    "user_id": user.telegram_id,
-                },
-            )
-            raise WishlistNotFoundError(f"Wishlist {wishlist_id} not found")
-        if not await self.repo.user_exists(user.telegram_id):
-            logger.warning(
-                "View history record skipped: user %s is not stored",
-                user.telegram_id,
-                extra={
-                    "event": "view_history_user_missing",
                     "wishlist_id": wishlist_id,
                     "user_id": user.telegram_id,
                 },
