@@ -14,6 +14,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from wishenka.i18n import DEFAULT_LOCALE, SUPPORTED_LOCALES, resolve_telegram_locale, t
+from wishenka.notices.access import accessible_favorite_exists_sql
 from wishenka.notices.destinations import deactivate_bot_destination
 from wishenka.notices.models import TransactionalStore
 from wishenka.notices.rate import block_until, reserve_permit
@@ -217,8 +218,7 @@ async def _resolve_live_reminder_content(
                     "WHERE l.id=:list AND l.status IN ('active','archived') "
                     "AND (l.owner_id=:user OR EXISTS (SELECT 1 FROM wl_members m "
                     "WHERE m.wishlist_id=l.id AND m.user_id=:user) OR "
-                    "(:kind='list' AND EXISTS (SELECT 1 FROM wl_favorites f "
-                    "WHERE f.wishlist_id=l.id AND f.user_id=:user)) OR "
+                    f"(:kind='list' AND {accessible_favorite_exists_sql('l', ':user')}) OR "
                     "EXISTS (SELECT 1 FROM wl_reservations r JOIN wl_items ri "
                     "ON ri.id=r.wish_item_id WHERE ri.wishlist_id=l.id "
                     "AND (:item=ri.id OR (:item IS NULL AND "

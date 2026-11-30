@@ -67,6 +67,7 @@ Private /birthdays -------- birthday_entries /
 | --------- | ------ | -------------- |
 | `EventProducer` / `SharedEvent` | `wishenka/notices/events.py` | Enqueues content-free shared wishlist and opt-in reservation confirmation intents inside the domain transaction |
 | `NotificationPreferencesStore` | `wishenka/notices/preferences.py` | Manages global (`user_notification_settings`) and per-wishlist (`wl_list_notification_settings`) notification preferences, access checks, and effective preference resolution |
+| Access predicates | `wishenka/notices/access.py` | SQL fragments for current grants and favorites |
 | `TransactionalStore` | `wishenka/notices/models.py` | `Protocol` defining an atomic `BEGIN IMMEDIATE` `transaction(work)` boundary satisfied by `WishlistStore` and `NoticeStore` |
 | `NoticeStore` / `ClaimedNotice` | `wishenka/notices/store.py` | Public `transaction(work)` boundary, fenced claiming, pre-send eligibility refresh, reminder lifecycle (`claim_reminder`, `refresh_reminder`, `settle_reminder`), settlement, and unified retention purge for `notification_outbox` and `reminder_outbox` |
 | `upsert_bot_destination` / `deactivate_bot_destination` | `wishenka/notices/destinations.py` | Shared `bot_destinations` lifecycle helpers that maintain `active` and `updated_at` across bot and notice call sites |
@@ -239,10 +240,11 @@ Seven Alembic revisions extend the wishlist database schema for notifications, r
        reservation on the item (or on any item in the list for `list_archived`, `list_restored`, and
        `list_updated`) where the user is not the wish recipient (`recipient_user_id <> user` and
        non-collaborative `owner_id <> user`).
-     - For `list` occasion reminders, the list must be `active`, the user must be the owner, a
-       member, or have favorited the list (`wl_favorites`), `utc_event_date(wl.event_date)` must
-       still match the queued `event_date`, and `event_date` must not be in the past (`event_date >=
-       today_utc`).
+     - For `list` occasion reminders, the list must be `active`, and the user must qualify through
+       an owner, member, eligible reservation, or accessible favorite path. A favorite requires
+       current membership or a share grant matching the list's current public token.
+       `utc_event_date(wl.event_date)` must still match the queued `event_date`, which must not be
+       in the past (`event_date >= today_utc`).
      - For `birthday` reminders, the `birthday_entries` row must match `birthday_id`, `revision`,
        `owner_id`, and `deleted = 0`, and `event_date` must not be in the past.
    - Any row failing eligibility at claim or refresh is transitioned to `status = 'skipped'`.
@@ -263,13 +265,32 @@ Seven Alembic revisions extend the wishlist database schema for notifications, r
 - **Global categories** (`GLOBAL_NOTIFICATION_DEFAULTS`): `wishlist_changes` (`True`), `reservation_changes` (`False`, explicit opt-in), `gift_received` (`True`), `reminders` (`True`), `birthday_reminders` (`True`).
 - **Per-wishlist categories** (`WISHLIST_NOTIFICATION_CATEGORIES`): `wishlist_changes`, `reservation_changes`, `gift_received`, `reminders`. A list-level row may be `True`, `False`, or deleted (`None` in the API) to inherit the global setting.
 - **Effective resolution order**: `override` (`wl_list_notification_settings`) -> `global` (`user_notification_settings`) -> `default` (`GLOBAL_NOTIFICATION_DEFAULTS`).
-- **Access check**: Only non-deleted wishlists (`status IN ('active', 'archived')`) where the user is `owner_id`, a member in `wl_members`, or has the list in `wl_favorites` are exposed or configurable.
+- **Access check**: Only active or archived wishlists where the user is the owner, a member, or
+  has a favorite backed by current membership or a current share grant are exposed or configurable.
 - **`birthday_reminders` precedence in `wishenka/notices/reminders.py`**: When `claim_reminder` or `refresh_reminder` evaluates a `kind == "birthday"` row, `_read_user_setting` resolves `COALESCE(birthday_reminders, reminders)` (falling back to `1` if neither row exists). Disabling `birthday_reminders` suppresses already-queued `reminder_outbox` birthday rows (`status = 'skipped'`) without deleting `birthday_entries`.
 - **Mini App endpoints (`wishenka/web/routes/profile.py`)**: `GET /api/profile/preferences`, `PUT /api/profile/notifications/global`, `GET /api/profile/notifications/wishlists/{wishlist_id}`, and `PUT /api/profile/notifications/wishlists/{wishlist_id}` (plus `GET /settings` UI).
 - **Settings UI (`WISHENKA-291`)**: the screen shows inherited vs override badges derived from
   this resolution order and reconciles ambiguous failures by re-reading the preferences; no
   backend rule changed. See
   [miniapp.md](miniapp.md#personal-settings-screen-wishenka-291).
+
+### Favorite Access in Notification Queries
+
+`wishenka/notices/access.py` supplies SQL fragments used by preferences, the scheduler, and
+live reminder resolution. `wishlist_access_via_grant_sql(list_alias, user_expr)` checks for
+membership or a `wl_share_access` grant whose token equals the list's current `public_token`.
+`accessible_favorite_exists_sql(list_alias, user_expr)` additionally requires the matching
+`wl_favorites` row. Both arguments are trusted SQL identifiers or expressions, never user input;
+bind user values as query parameters.
+
+Preferences use the favorite predicate for active and archived lists. The scheduler uses the
+grant predicate when selecting favorite recipients for active lists. Claim and refresh use the
+favorite predicate for `list` reminders while retaining their independent owner, member, and
+eligible reservation paths. Consequently, stale favorites and grants tied to a rotated token do
+not independently authorize notifications. The checks require no additional configuration or
+migration. Changes to access rules should also consider the separately implemented wishlist
+favorite-read predicates; [WISHENKA-373](https://pypost.atlassian.net/browse/WISHENKA-373) tracks
+their consolidation or contract testing.
 
 ### Private `/birthdays` Tracking Flow
 
@@ -327,8 +348,9 @@ Implemented in `wishenka/bot/birthdays.py` (`create_birthday_router`), mounted b
     service restart up to the event date itself, while never scheduling overdue occasions
     (`remaining < 0`).
   - **Wishlist reminders:** Candidate recipients are the union of `owner_id`, `wl_members`, and
-    `wl_favorites` for the active list. Inserted into `reminder_outbox` with `INSERT OR IGNORE` and
-    unique `occurrence_key = "list:{wishlist_id}:{event_iso}:{lead}:{user_id}"`.
+    favorite holders with membership or a share grant matching the current public token. Stale
+    favorites do not qualify. Inserted into `reminder_outbox` with `INSERT OR IGNORE` and unique
+    `occurrence_key = "list:{wishlist_id}:{event_iso}:{lead}:{user_id}"`.
   - **Birthday reminders:** Evaluates `today.year` and `today.year + 1`. If `month == 2` and
     `day == 29` in a non-leap year (`not calendar.isleap(year)`), the occurrence date is mapped to
     February 28 (`YYYY-02-28`). Inserted into `reminder_outbox` for the entry's owner with
@@ -661,6 +683,9 @@ the complete observability specifications.
     previously queued `reminder_outbox` rows, which transition to `skipped` at claim/refresh time.
   - Reminders are evaluated in UTC (`utc_event_date`); if `event_date` is already before the current
     UTC date when claimed, the row is skipped.
+  - For a favorite recipient, check the membership row or the share grant and whether its token
+    matches the current list token. A favorite alone does not restore access after token rotation.
+    Verify other eligible roles before concluding the recipient should be excluded.
 - **High retry rate or delayed sends during bursts:**
   - Check `notice_rate_slots` (`SELECT * FROM notice_rate_slots`). A `blocked` row with
     `second > now` means Telegram returned `429 Too Many Requests` (`TelegramRetryAfter`) and all

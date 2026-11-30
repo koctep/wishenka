@@ -10,6 +10,8 @@ from typing import Literal
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from wishenka.notices.access import accessible_favorite_exists_sql
+
 logger = logging.getLogger("wishenka.notices.preferences")
 
 PreferenceSource = Literal["override", "global", "default"]
@@ -117,8 +119,7 @@ class NotificationPreferencesStore:
                     "AND (l.owner_id = :uid "
                     "OR EXISTS(SELECT 1 FROM wl_members m "
                     "WHERE m.wishlist_id = l.id AND m.user_id = :uid) "
-                    "OR EXISTS(SELECT 1 FROM wl_favorites f "
-                    "WHERE f.wishlist_id = l.id AND f.user_id = :uid))"
+                    f"OR {accessible_favorite_exists_sql()})"
                 ),
                 {"uid": telegram_id, "wl_id": wishlist_id},
             )
@@ -236,8 +237,7 @@ class NotificationPreferencesStore:
                         "AND (l.owner_id = :uid "
                         "OR EXISTS(SELECT 1 FROM wl_members m "
                         "WHERE m.wishlist_id = l.id AND m.user_id = :uid) "
-                        "OR EXISTS(SELECT 1 FROM wl_favorites f "
-                        "WHERE f.wishlist_id = l.id AND f.user_id = :uid)) "
+                        f"OR {accessible_favorite_exists_sql()}) "
                         "ORDER BY l.id ASC"
                     ),
                     {"uid": telegram_id},

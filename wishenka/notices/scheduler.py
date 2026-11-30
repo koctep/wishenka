@@ -10,6 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from wishenka.config import Settings
+from wishenka.notices.access import wishlist_access_via_grant_sql
 from wishenka.notices.models import TransactionalStore
 
 logger = logging.getLogger("wishenka.notices.scheduler")
@@ -71,7 +72,10 @@ class ReminderScheduler:
                             text(
                                 "SELECT owner_id AS user_id FROM wl_lists WHERE id=:id UNION "
                                 "SELECT user_id FROM wl_members WHERE wishlist_id=:id UNION "
-                                "SELECT user_id FROM wl_favorites WHERE wishlist_id=:id"
+                                "SELECT f.user_id FROM wl_favorites f "
+                                "JOIN wl_lists l ON l.id=f.wishlist_id "
+                                "WHERE f.wishlist_id=:id AND l.status='active' AND "
+                                f"{wishlist_access_via_grant_sql('l', 'f.user_id')}"
                             ),
                             {"id": wl["id"]},
                         )
