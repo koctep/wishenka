@@ -228,6 +228,9 @@ Seven Alembic revisions extend the wishlist database schema for notifications, r
      - For `item_quantity_overbooked`, the list must be active or archived, the giver must still
        hold an active or purchased promise, must not be the recipient, and received plus occupied
        units must still exceed requested quantity. The notice uses `wishlist_changes` preferences.
+       Send-time re-authorization across promise cancellation, quantity increase,
+       giver-becomes-recipient, and wishlist deletion is covered by
+       `tests/test_wishenka_260_overbooked_reauth.py`.
      - For `reservation_confirmation`, the list must be `active`, the user must still hold a
        reservation on the item, must not be the recipient, and `reservation_changes` must be
        explicitly `1`.
@@ -672,7 +675,7 @@ the complete observability specifications.
 Run the focused notification, reminder, upgrade, operator, concurrency, and observability test suites with:
 
 ```bash
-make test PYTEST_JOBS=0 PYTEST_ARGS='tests/test_notice_delivery_repro.py tests/test_notice_wishlist_events.py tests/test_notice_upgrade.py tests/test_notice_operator.py tests/test_notice_worker_concurrency.py tests/test_telegram_notice_smoke.py tests/test_reminder_scan_paging.py tests/test_service_notice_observability.py tests/test_receipt_notices.py tests/test_receipt_observability.py tests/test_wishenka_60_repro.py tests/test_wishenka_60_observability.py tests/test_wishenka_34_repro.py tests/test_wishenka_34_preferences.py tests/test_wishenka_181_repro.py tests/test_wishenka_183_repro.py tests/test_wishenka_183_updated_at.py tests/test_notice_retention.py'
+make test PYTEST_JOBS=0 PYTEST_ARGS='tests/test_notice_delivery_repro.py tests/test_notice_wishlist_events.py tests/test_notice_upgrade.py tests/test_notice_operator.py tests/test_notice_worker_concurrency.py tests/test_telegram_notice_smoke.py tests/test_reminder_scan_paging.py tests/test_service_notice_observability.py tests/test_receipt_notices.py tests/test_receipt_observability.py tests/test_wishenka_60_repro.py tests/test_wishenka_60_observability.py tests/test_wishenka_34_repro.py tests/test_wishenka_34_preferences.py tests/test_wishenka_181_repro.py tests/test_wishenka_183_repro.py tests/test_wishenka_183_updated_at.py tests/test_wishenka_260_overbooked_reauth.py tests/test_notice_retention.py'
 ```
 
 ### Live Telegram Smoke Test & Manual Verification Checklist

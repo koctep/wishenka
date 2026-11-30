@@ -1360,6 +1360,24 @@ make test PYTEST_JOBS=0 PYTEST_ARGS="tests/test_notice_store_transaction_repro.p
 make test PYTEST_JOBS=0 PYTEST_ARGS="tests/test_wishenka_183_repro.py tests/test_wishenka_183_updated_at.py"
 ```
 
+## Повторная авторизация уведомления `item_quantity_overbooked` перед отправкой (WISHENKA-260)
+
+Модуль `tests/test_wishenka_260_overbooked_reauth.py` (5 тестов) проверяет, что `NoticeWorker.run_once` через `claim_reminder` и `refresh_reminder` повторно проверяет право на доставку уже поставленного в `reminder_outbox` уведомления `item_quantity_overbooked` перед отправкой в Telegram:
+
+- `test_overbooked_suppressed_when_promise_cancelled` — отмена обещания дарителем переводит строку в `skipped` без отправки;
+- `test_overbooked_suppressed_when_quantity_raised` — увеличение запрошенного количества (перебронирование устранено) подавляет отправку;
+- `test_overbooked_suppressed_when_giver_becomes_recipient` — смена получателя желания на дарителя подавляет отправку;
+- `test_overbooked_suppressed_when_wishlist_deleted` — удаление вишлиста подавляет отправку;
+- `test_overbooked_delivered_once_when_still_authorized` — контрольный тест: при сохранении условий уведомление доставляется ровно один раз.
+
+Во всех сценариях подавления проверяются отсутствие отправки, событие `service_notice_skipped` с `reason="unauthorized"` и отсутствие утечки приватных данных.
+
+Запуск модуля:
+
+```bash
+make test PYTEST_JOBS=0 PYTEST_ARGS="tests/test_wishenka_260_overbooked_reauth.py"
+```
+
 ## Известные ограничения
 
 Тесты удаления вишлиста WISHENKA-295: см. раздел «Тесты удаления вишлиста владельцем
