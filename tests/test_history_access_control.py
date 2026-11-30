@@ -36,7 +36,7 @@ from wishenka.web.app import create_app
 from wishenka.web.dependencies import get_wishlist_repository
 from wishenka.wishlists.exceptions import WishlistNotFoundError
 from wishenka.wishlists.migrations import _configured
-from wishenka.wishlists.models import WishlistRole
+from wishenka.wishlists.models import ViewHistoryEntry, WishlistRole
 from wishenka.wishlists.repo_ops import RepoWishlistOps
 from wishenka.wishlists.service import WishlistService
 
@@ -729,3 +729,145 @@ def test_injected_in_memory_service_records_share_view_without_db_user_row(
     other_history = client.get("/api/history", headers=other_headers)
     assert other_history.status_code == 200
     assert [item["id"] for item in other_history.json()] == [wl_id]
+
+
+def _user(telegram_id: int, first_name: str) -> AuthenticatedUser:
+    """Build an AuthenticatedUser for direct WishlistService unit tests."""
+    return AuthenticatedUser(
+        telegram_id=telegram_id,
+        first_name=first_name,
+        auth_method="session_token",
+    )
+
+
+def test_service_record_view_allows_authorized_users_and_fails_closed(tmp_path: Path) -> None:
+    """WishlistService.record_view allows owner/member/share viewer and rejects others."""
+    owner = _user(101, "Owner")
+    member = _user(202, "Member")
+    viewer = _user(303, "Viewer")
+    stranger = _user(404, "Stranger")
+
+    async def scenario() -> None:
+        async with open_service(
+            tmp_path / "service_record_view.db", owner, member, viewer, stranger
+        ) as svc:
+            wl = await svc.create_wishlist(owner, title="Accessible List")
+            deleted_wl = await svc.create_wishlist(owner, title="Deleted List")
+            await svc.add_member(wl.id, owner, member.telegram_id, WishlistRole.MEMBER)
+            await svc.get_wishlist_by_public_token(wl.public_token, current_user=viewer)
+            await svc.delete_wishlist(deleted_wl.id, owner)
+
+            for actor in (owner, member, viewer):
+                entry = await svc.record_view(actor, wl.id)
+                assert isinstance(entry, ViewHistoryEntry)
+                assert entry.user_id == actor.telegram_id
+                assert entry.wishlist_id == wl.id
+
+            with pytest.raises(WishlistNotFoundError):
+                await svc.record_view(stranger, wl.id)
+
+            with pytest.raises(WishlistNotFoundError):
+                await svc.record_view(owner, deleted_wl.id)
+
+    asyncio.run(scenario())
+
+
+def test_service_get_history_filters_unauthorized_and_deleted_and_respects_limit(
+    tmp_path: Path,
+) -> None:
+    """WishlistService.get_history returns authorized non-deleted entries up to limit."""
+    db_path = tmp_path / "service_get_history.db"
+    owner = _user(101, "Owner")
+    member = _user(202, "Member")
+    viewer = _user(303, "Viewer")
+    stranger = _user(404, "Stranger")
+
+    async def scenario() -> None:
+        async with open_service(db_path, owner, member, viewer, stranger) as svc:
+            wl1 = await svc.create_wishlist(owner, title="First List")
+            wl2 = await svc.create_wishlist(owner, title="Second List")
+            wl3 = await svc.create_wishlist(owner, title="Third List")
+            wl_deleted = await svc.create_wishlist(owner, title="Deleted List")
+
+            await svc.add_member(wl1.id, owner, member.telegram_id, WishlistRole.MEMBER)
+            await svc.get_wishlist_by_public_token(wl1.public_token, current_user=viewer)
+
+            for wl in (wl1, wl2, wl3, wl_deleted):
+                await svc.record_view(owner, wl.id)
+            await svc.delete_wishlist(wl_deleted.id, owner)
+
+            await svc.record_view(member, wl1.id)
+            await svc.record_view(viewer, wl1.id)
+
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "INSERT INTO wl_view_history (user_id, wishlist_id, viewed_at) "
+                    "VALUES (?, ?, ?)",
+                    (stranger.telegram_id, wl1.id, datetime.now(UTC).isoformat()),
+                )
+                conn.commit()
+
+            limited = await svc.get_history(owner, limit=2)
+            assert [wl.id for wl, _ in limited] == [wl3.id, wl2.id]
+            assert all(isinstance(viewed_at, datetime) for _, viewed_at in limited)
+
+            full_owner_history = await svc.get_history(owner)
+            assert [wl.id for wl, _ in full_owner_history] == [wl3.id, wl2.id, wl1.id]
+
+            assert [wl.id for wl, _ in await svc.get_history(member)] == [wl1.id]
+            assert [wl.id for wl, _ in await svc.get_history(viewer)] == [wl1.id]
+            assert await svc.get_history(stranger) == []
+
+    asyncio.run(scenario())
+
+
+def test_service_remove_member_revokes_history_unless_share_access_retained(
+    tmp_path: Path,
+) -> None:
+    """remove_member revokes history without share access and preserves it with share access."""
+    owner = _user(101, "Owner")
+    member_only = _user(202, "MemberOnly")
+    member_with_share = _user(303, "MemberWithShare")
+
+    async def scenario() -> None:
+        async with open_service(
+            tmp_path / "service_remove_member.db", owner, member_only, member_with_share
+        ) as svc:
+            wl = await svc.create_wishlist(owner, title="Collab List")
+            await svc.add_member(wl.id, owner, member_only.telegram_id, WishlistRole.MEMBER)
+            await svc.add_member(wl.id, owner, member_with_share.telegram_id, WishlistRole.MEMBER)
+
+            await svc.get_wishlist_by_public_token(wl.public_token, current_user=member_with_share)
+            await svc.record_view(member_only, wl.id)
+            await svc.record_view(member_with_share, wl.id)
+
+            await svc.remove_member(wl.id, owner, member_only.telegram_id)
+            await svc.remove_member(wl.id, owner, member_with_share.telegram_id)
+
+            assert await svc.get_history(member_only) == []
+            with pytest.raises(WishlistNotFoundError):
+                await svc.record_view(member_only, wl.id)
+
+            assert [item.id for item, _ in await svc.get_history(member_with_share)] == [wl.id]
+            retained = await svc.record_view(member_with_share, wl.id)
+            assert retained.wishlist_id == wl.id
+
+    asyncio.run(scenario())
+
+
+def test_service_in_memory_history_and_remove_member_fail_closed() -> None:
+    """WishlistService.in_memory() fails closed for record_view, get_history, remove_member."""
+    svc = WishlistService.in_memory()
+    actor = _user(101, "Actor")
+
+    async def scenario() -> None:
+        with pytest.raises(WishlistNotFoundError, match="repository path"):
+            await svc.record_view(actor, 1)
+
+        with pytest.raises(WishlistNotFoundError, match="repository path"):
+            await svc.get_history(actor)
+
+        with pytest.raises(WishlistNotFoundError, match="repository path"):
+            await svc.remove_member(1, actor, 2)
+
+    asyncio.run(scenario())

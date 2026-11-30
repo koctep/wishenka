@@ -983,6 +983,25 @@ flowchart TD
   is returned, and it is not a commit.
 - **Migration** `purge_legacy_non_member_view_history`: deletes `wl_view_history`
   rows that are not owner, member, or current-grant. `ROLLBACK_POLICY = "one-way"`.
+- **Direct service unit tests (WISHENKA-347)**:
+  [`tests/test_history_access_control.py`](../../tests/test_history_access_control.py)
+  exercises `WishlistService.record_view`, `WishlistService.get_history`, and
+  `WishlistService.remove_member` directly against a migrated SQLite store via
+  `open_service` (`tests/receipt_support.py`), alongside
+  `WishlistService.in_memory()` fail-closed checks:
+  - `test_service_record_view_allows_authorized_users_and_fails_closed`: verifies
+    `record_view` succeeds for owner, member, and active share-link viewer, and
+    raises `WishlistNotFoundError` for strangers and deleted wishlists.
+  - `test_service_get_history_filters_unauthorized_and_deleted_and_respects_limit`:
+    verifies `get_history` returns `(Wishlist, datetime)` tuples in recency
+    order, filters out deleted wishlists and unauthorized `wl_view_history` rows,
+    and respects `limit`.
+  - `test_service_remove_member_revokes_history_unless_share_access_retained`:
+    verifies `remove_member` revokes history when no share grant exists and
+    preserves history when a current share-link grant is retained.
+  - `test_service_in_memory_history_and_remove_member_fail_closed`: verifies
+    `WishlistService.in_memory()` raises `WishlistNotFoundError` for
+    `record_view`, `get_history`, and `remove_member`.
 
 #### Usage
 
