@@ -307,6 +307,7 @@ def normalize_currency(
     raw_currency: str | None,
     *,
     fallback_text: Any = None,
+    default_currency: str = DEFAULT_CURRENCY,
 ) -> str:
     """Normalize raw currency symbol, code, or fallback price text into ISO 4217 uppercase code."""
     if raw_currency and isinstance(raw_currency, str):
@@ -337,13 +338,13 @@ def normalize_currency(
     if raw_currency and isinstance(raw_currency, str) and raw_currency.strip():
         logger.debug(
             "Unrecognized currency token; falling back to %s",
-            DEFAULT_CURRENCY,
+            default_currency,
             extra={
                 "event": "currency_fallback_default",
-                "currency": DEFAULT_CURRENCY,
+                "currency": default_currency,
             },
         )
-    return DEFAULT_CURRENCY
+    return default_currency
 
 
 def extract_domain(url: str | None) -> str | None:
@@ -366,6 +367,16 @@ def derive_store_name(
     brand: str | None = None,
 ) -> str:
     """Determine store name from OpenGraph site name, brand, or domain mapping."""
+    try:
+        # Lazy import: marketplaces imports this module (circular dependency).
+        from wishenka.items.marketplaces import MarketplaceRegistry
+
+        rule = MarketplaceRegistry.get_rule(base_url)
+        if rule is not None and getattr(rule, "store_name_overrides_page", False):
+            return rule.store_name
+    except ImportError:
+        pass
+
     if og_site_name and og_site_name.strip():
         return og_site_name.strip()
 
@@ -415,6 +426,87 @@ def _get_text(tag: Any) -> str | None:
         res = text.strip()
         return res if res else None
     return None
+
+
+_AMAZON_PRICE_CONTAINERS = (
+    "#corePrice_feature_div",
+    "#corePriceDisplay_desktop_feature_div",
+    "#apex_desktop",
+)
+_AMAZON_PRICE_RANGE_RE = re.compile(r"\d[^\d]*\s[-–—]\s[^\d]*\d")
+_AMAZON_TITLE_PREFIX_RE = re.compile(r"^\s*Amazon\.es\s*:\s*", re.IGNORECASE)
+
+
+def _is_amazon_es(base_url: str) -> bool:
+    """Return True when the registry resolves the URL to the Amazon.es rule."""
+    try:
+        # Lazy import: marketplaces imports this module (circular dependency).
+        from wishenka.items.marketplaces import AmazonEsRule, MarketplaceRegistry
+
+        return isinstance(MarketplaceRegistry.get_rule(base_url), AmazonEsRule)
+    except ImportError:
+        return False
+
+
+def _amazon_price_text(soup: Any) -> str | None:
+    """Return the single unambiguous main price text, or None when absent or ambiguous."""
+    texts: list[str] = []
+    for container_selector in _AMAZON_PRICE_CONTAINERS:
+        container = soup.select_one(container_selector)
+        if container is None:
+            continue
+        for node in container.select("span.a-price:not(.a-text-price) span.a-offscreen"):
+            if node.find_parent(attrs={"data-a-strike": True}) is not None:
+                continue
+            text = _get_text(node)
+            if text and text not in texts:
+                texts.append(text)
+        if texts:
+            break
+    if len(texts) != 1 or _AMAZON_PRICE_RANGE_RE.search(texts[0]):
+        if texts:
+            logger.debug(
+                "Amazon price skipped as ambiguous",
+                extra={
+                    "event": "amazon_price_ambiguous",
+                    "candidates_count": len(texts),
+                    "is_range": len(texts) == 1,
+                },
+            )
+        return None
+    return texts[0]
+
+
+def _amazon_fallback(
+    soup: Any, raw_html_title: str | None, *, need_title: bool, need_price: bool, need_image: bool
+) -> tuple[str | None, str | None, str | None]:
+    """Amazon.es markup fallback (title, price text, image); fills only what is requested."""
+    title: str | None = None
+    price: str | None = None
+    image: str | None = None
+    try:
+        if need_title:
+            title = _get_text(soup.select_one("#productTitle"))
+            if not title and raw_html_title:
+                stripped = _AMAZON_TITLE_PREFIX_RE.sub("", raw_html_title).strip()
+                if stripped and stripped.lower() != "amazon.es":
+                    title = stripped
+        if need_price:
+            price = _amazon_price_text(soup)
+        if need_image:
+            img = soup.select_one("#landingImage")
+            for candidate in (_get_attr(img, "data-old-hires"), _get_attr(img, "src")):
+                if candidate and not candidate.lower().startswith("data:"):
+                    image = candidate
+                    break
+    except Exception:
+        logger.warning(
+            "Amazon fallback extraction skipped",
+            extra={"event": "amazon_fallback_skipped"},
+            exc_info=True,
+        )
+        return None, None, None
+    return title, price, image
 
 
 class HtmlMetadataExtractor:
@@ -578,8 +670,41 @@ class HtmlMetadataExtractor:
             micro_curr = soup.select_one('[itemprop="priceCurrency"]')
             currency_raw = _get_attr(micro_curr, "content") or _get_text(micro_curr)
 
+        # 3b. Amazon.es fallback layer: fills only fields the generic cascade left empty.
+        is_amazon = _is_amazon_es(base_url)
+        if is_amazon:
+            amz_title, amz_price, amz_image = _amazon_fallback(
+                soup,
+                raw_html_title,
+                need_title=not title,
+                need_price=price_raw is None,
+                need_image=not image_url,
+            )
+            filled = [
+                name
+                for name, value, current in (
+                    ("title", amz_title, title),
+                    ("price", amz_price, price_raw),
+                    ("image", amz_image, image_url),
+                )
+                if value and not current
+            ]
+            title = title or amz_title
+            if price_raw is None:
+                price_raw = amz_price
+            image_url = image_url or amz_image
+            logger.debug(
+                "Amazon fallback layer filled %d field(s)",
+                len(filled),
+                extra={
+                    "event": "amazon_fallback_applied",
+                    "url_domain": url_domain,
+                    "filled_fields": filled,
+                },
+            )
+
         # 4. Standard HTML Fallback
-        if not title and raw_html_title:
+        if not title and raw_html_title and not is_amazon:
             title = raw_html_title
 
         if not description:
@@ -595,7 +720,11 @@ class HtmlMetadataExtractor:
             if decimal_price is not None and decimal_price.is_integer()
             else decimal_price
         )
-        normalized_curr = normalize_currency(currency_raw, fallback_text=price_raw)
+        normalized_curr = normalize_currency(
+            currency_raw,
+            fallback_text=price_raw,
+            default_currency="EUR" if is_amazon else DEFAULT_CURRENCY,
+        )
         resolved_image = urljoin(base_url, image_url.strip()) if image_url else None
         store = derive_store_name(base_url, og_site_name=og_site_name, brand=brand_name)
 

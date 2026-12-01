@@ -1,0 +1,41 @@
+# Synthetic fixture (WISHENKA-410): hand-written Amazon robot-check page (503 variant).
+# The 200 OK variant is exercised inline in tests/test_amazon_es_support.py.
+version: 1
+marketplace: amazon_es
+scenario: antibot
+interactions:
+  - recorded_at: "2026-12-01T00:00:00Z"
+    request:
+      method: GET
+      uri: https://www.amazon.es/dp/B0ABCD1234
+      headers:
+        accept:
+          - text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8
+        accept-language:
+          - ru-RU,ru;q=0.9,en;q=0.8
+        user-agent:
+          - Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1
+      body: null
+    response:
+      status:
+        code: 503
+        message: Service Unavailable
+      http_version: HTTP/1.1
+      headers:
+        content-type:
+          - text/html; charset=utf-8
+      body:
+        string: |
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="utf-8">
+            <title>Amazon.es CAPTCHA Robot Check</title>
+          </head>
+          <body>
+            <form action="/errors/validateCaptcha" method="get">
+              <h4>Introduce los caracteres que ves a continuación</h4>
+              <p>Para enviar consultas automatizadas contacta con api-services-support@amazon.com</p>
+            </form>
+          </body>
+          </html>

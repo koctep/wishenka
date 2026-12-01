@@ -22,7 +22,7 @@ from wishenka.items.fetcher import (
     fetch_provenance,
     validate_url,
 )
-from wishenka.items.marketplaces import clean_url
+from wishenka.items.marketplaces import MarketplaceRegistry
 from wishenka.items.models import InputType
 from wishenka.items.parser import HtmlMetadataExtractor, derive_store_name, extract_domain
 from wishenka.items.preview_cache import PreviewCache
@@ -61,6 +61,10 @@ CHALLENGE_SIGNATURES = [
     "antibot-challenge",
     "ozon-captcha",
     "fab_chlg",
+    "validatecaptcha",
+    "api-services-support@amazon",
+    "enter the characters you see below",
+    "introduce los caracteres",
 ]
 
 
@@ -162,7 +166,7 @@ class ItemPreviewService:
 
         # The fetch and cache key keep the original link so the SSRF credential ban applies;
         # only the sanitized form leaves this method.
-        target_url = clean_url(raw_link)
+        target_url = MarketplaceRegistry.clean_url(raw_link)
         safe_target_url = sanitize_link(target_url)
         url_domain = extract_domain(safe_target_url)
         store_name = derive_store_name(safe_target_url or "") or None

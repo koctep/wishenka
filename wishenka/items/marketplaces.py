@@ -1,6 +1,7 @@
 """Marketplace registry and normalization rules for major e-commerce platforms."""
 
 import logging
+import re
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -99,6 +100,8 @@ class BaseMarketplaceRule:
     domains: tuple[str, ...] = ()
     store_name: str = ""
     store_icon_url: str | None = None
+    # When True the rule's store name beats page-provided names (og:site_name, brand).
+    store_name_overrides_page: bool = False
 
     def matches(self, domain: str) -> bool:
         """Check if rule matches domain or domain alias."""
@@ -180,6 +183,71 @@ class MegamarketRule(BaseMarketplaceRule):
     store_icon_url: str | None = None
 
 
+_AMAZON_ES_HOSTS = frozenset({"amazon.es", "www.amazon.es"})
+_AMAZON_PRODUCT_PATH_RE = re.compile(
+    r"^/(?:[^/]+/)*?(?:dp|gp/product)/(?P<asin>[A-Za-z0-9]{10})(?=/|$)", re.IGNORECASE
+)
+_AMAZON_VARIANT_KEYS = ("th", "psc")
+
+
+class AmazonEsRule(BaseMarketplaceRule):
+    """Amazon.es rule: exact host match and allowlist canonicalization of product links."""
+
+    domains: tuple[str, ...] = ("amazon.es",)
+    store_name: str = "Amazon"
+    store_icon_url: str | None = None
+    store_name_overrides_page: bool = True
+
+    def matches(self, domain: str) -> bool:
+        """Match only amazon.es and www.amazon.es; subdomains are out of scope."""
+        if not domain:
+            return False
+        clean = domain.lower().strip()
+        if clean.startswith("www."):
+            clean = clean[4:]
+        return clean == "amazon.es"
+
+    def clean_url(self, url: str) -> str:
+        """Reduce a product link to https://www.amazon.es/dp/<ASIN> plus th/psc variant params."""
+        try:
+            parts = urlsplit((url or "").strip())
+            host = (parts.hostname or "").lower()
+            _ = parts.port  # raises ValueError on a malformed port -> generic cleanup
+            if host not in _AMAZON_ES_HOSTS or parts.username or parts.password:
+                return super().clean_url(url)
+            match = _AMAZON_PRODUCT_PATH_RE.match(parts.path)
+            if match is None:
+                return super().clean_url(url)
+            query = parse_qsl(parts.query, keep_blank_values=True)
+        except ValueError:
+            return super().clean_url(url)
+
+        variant: dict[str, str] = {}
+        for key, val in query:
+            if key.lower() in _AMAZON_VARIANT_KEYS and key.lower() not in variant:
+                variant[key.lower()] = val
+        kept = [(k, variant[k]) for k in _AMAZON_VARIANT_KEYS if k in variant]
+        removed = [key for key, _ in query if key.lower() not in variant]
+        result = urlunsplit(
+            ("https", "www.amazon.es", f"/dp/{match.group('asin')}", urlencode(kept), "")
+        )
+        if removed:
+            logger.info(
+                "Cleaned %d parameter(s) from Amazon.es URL",
+                len(removed),
+                extra={
+                    "event": "marketplace_url_cleaned",
+                    "url_domain": "amazon.es",
+                    "removed_params_count": len(removed),
+                    "removed_keys": removed,
+                },
+            )
+        return result
+
+
+# Always-on rules, consulted before snapshot rules so an external rules file cannot drop them.
+_BUILTIN_RULES: tuple[MarketplaceRule, ...] = (AmazonEsRule(),)
+
 _DEFAULT_RULES: tuple[MarketplaceRule, ...] = (
     OzonRule(),
     WildberriesRule(),
@@ -249,7 +317,7 @@ class MarketplaceRegistry:
         if domain.startswith("www."):
             domain = domain[4:]
         snapshot = _default_manager.get_snapshot()
-        for rule in snapshot.rules:
+        for rule in (*_BUILTIN_RULES, *snapshot.rules):
             if isinstance(rule, (BaseMarketplaceRule, MarketplaceRule)) and rule.matches(domain):
                 logger.debug(
                     "Marketplace rule '%s' matched for domain %s",
@@ -282,6 +350,7 @@ class MarketplaceRegistry:
 
 
 __all__ = [
+    "AmazonEsRule",
     "AvitoRule",
     "BaseMarketplaceRule",
     "ConfiguredMarketplaceRule",

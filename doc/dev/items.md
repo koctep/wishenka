@@ -84,6 +84,9 @@ The `wishenka.items` package and its integration with `wishenka.wishlists` imple
 2. **Marketplace Normalization & URL Sanitization**:
    - Strips affiliate, tracking, and marketing query parameters (`utm_*`, `clid`, `from=share*`, `ref`, `fbclid`, `yclid`, etc.) via [`clean_url`](file:///home/src/wishenka/items/marketplaces.py#L29) and [`MarketplaceRegistry`](file:///home/src/wishenka/items/marketplaces.py#L162).
    - Extensible marketplace protocol [`MarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L83) with built-in rules for major Russian e-commerce platforms: **Ozon**, **Wildberries**, **Yandex Market**, **Avito**, and **Megamarket**.
+   - Supported international store: **Amazon.es** (`WISHENKA-410`), an always-on built-in rule
+     that canonicalizes product links to `https://www.amazon.es/dp/<ASIN>` (see section 2).
+     Other Amazon domains are not supported and keep the generic cleanup.
    - Resolves canonical store names and platform aliases (e.g. `wb.ru` $\rightarrow$ `Wildberries`, `m.avito.ru` $\rightarrow$ `Авито`).
 3. **Server-Side Request Forgery (SSRF) Defense**:
    - Multi-layered defense-in-depth driven by an immutable [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L49-L77) resolved from [`Settings`](file:///home/src/wishenka/config.py#L68-L205) (`WISHENKA_SSRF_*` environment variables / `.env`), preventing outbound calls to internal infrastructure, local loops, cloud metadata services, and unroutable addresses:
@@ -176,6 +179,9 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
 - **Protocol [`MarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L80-L93)** & **Base Class [`BaseMarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L96-L116)**:
   - Runtime-checkable protocol specifying `domains: tuple[str, ...]`, `store_name: str`, `store_icon_url: str | None`, `matches(domain: str) -> bool`, and `clean_url(url: str) -> str`.
   - `BaseMarketplaceRule` strips `www.` and matches exact domains or subdomains (`domain.endswith("." + d)`).
+  - `BaseMarketplaceRule.store_name_overrides_page: bool = False`. When a rule sets it to `True`,
+    `derive_store_name` returns the rule's `store_name` even if the page supplies `og:site_name`
+    or a brand (see section 5).
 - **Configured & Standard Marketplace Rules**:
   - [`ConfiguredMarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L119-L140): `BaseMarketplaceRule` subclass constructed from external config entries via `ConfiguredMarketplaceRule.from_config(config)`.
   - Built-in default rule classes (preserved for backward compatibility and default snapshot):
@@ -184,6 +190,28 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - [`YandexMarketRule`](file:///home/src/wishenka/items/marketplaces.py#L159-L164): `("market.yandex.ru", "yandex.ru")`, `"Яндекс Маркет"`.
     - [`AvitoRule`](file:///home/src/wishenka/items/marketplaces.py#L167-L172): `("avito.ru", "m.avito.ru", "avito.st")`, `"Авито"`.
     - [`MegamarketRule`](file:///home/src/wishenka/items/marketplaces.py#L175-L180): `("megamarket.ru", "sbermegamarket.ru")`, `"Мегамаркет"`.
+  - **Amazon.es (`AmazonEsRule`, `WISHENKA-410`)**: `("amazon.es",)`, store name `"Amazon"`,
+    `store_name_overrides_page = True`. It is not part of `_DEFAULT_RULES` (see *Always-on
+    built-in rules* below).
+    - **Matching**: `matches` accepts only `amazon.es` and `www.amazon.es` (case-insensitive).
+      Subdomains such as `m.amazon.es` or `smile.amazon.es` and other Amazon domains
+      (`amazon.fr`, `amazon.com`, `amazon.co.uk`, ...) do not match and keep the generic cleanup.
+    - **Canonical form**: a product link is reduced to `https://www.amazon.es/dp/<ASIN>`
+      (scheme forced to `https`, host forced to `www.amazon.es`, fragment dropped). The ASIN is
+      the 10 alphanumeric characters after `/dp/` or `/gp/product/`, optionally preceded by a
+      slug segment (`/<slug>/dp/<ASIN>`). A trailing path (for example `/ref=...`) is dropped.
+      The ASIN keeps the case it had in the link.
+    - **Variant parameters**: only `th` and `psc` survive. Keys are matched case-insensitively,
+      the first occurrence of each key wins, blank values are kept, and the output order is
+      always `th` then `psc` (for example `?psc=1&th=1` becomes `?th=1&psc=1`), each
+      independent of the other. Every other parameter (`tag`, `ref`, `smid`, `utm_*`, ...)
+      is dropped. When anything is dropped, `marketplace_url_cleaned` is logged with
+      `url_domain="amazon.es"` and the removed key names only.
+    - **Generic fallback**: a link on `amazon.es` / `www.amazon.es` without a recognizable
+      product path (no `/dp/` or `/gp/product/` plus ASIN), a link with credentials in the
+      authority, or a link with a malformed port is cleaned by the generic cleaner
+      (tracking parameters only), not canonicalized.
+    - **Idempotence**: cleaning an already canonical link returns it unchanged.
 - **External Rules Schema & Hot-Reload Manager ([`wishenka/items/rules_config.py`](file:///home/src/wishenka/items/rules_config.py))**:
   - **Pydantic v2 Schemas** (`ConfigDict(frozen=True, extra="forbid")`):
     - [`MarketplaceRulesFileConfig`](file:///home/src/wishenka/items/rules_config.py#L168-L177): `version: Literal[1] = 1`, `tracking: TrackingConfig`, `marketplaces: tuple[MarketplaceRuleConfig, ...]` (defaults to `DEFAULT_MARKETPLACE_CONFIGS`).
@@ -196,9 +224,23 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - Maintains an immutable [`MarketplaceRulesSnapshot`](file:///home/src/wishenka/items/rules_config.py#L180-L188) (`tracking_prefixes`, `tracking_keys: frozenset[str]`, `tracking_value_rules`, `rules`, `source`) for lock-free reader access (`get_snapshot()`), while serializing writes under `threading.Lock`.
     - `configure(path)` loads initial rules (or resets to defaults when `path` is `None`/blank). `reload_if_changed()` compares `(st_mtime_ns, st_size, st_ino)` via `os.stat` (skipping unchanged files and repeated failed stat signatures), and `reload()` forces a reload.
     - Fault tolerance: on `OSError`, `yaml.YAMLError`, `json.JSONDecodeError`, `ValueError`, or `ValidationError`, preserves the last valid `MarketplaceRulesSnapshot` (or built-in defaults on initial load failure) and logs `marketplace_rules_load_failed` / `marketplace_rules_reload_failed`.
+- **Always-on built-in rules (`_BUILTIN_RULES`)**:
+  - `_BUILTIN_RULES = (AmazonEsRule(),)` is consulted by `MarketplaceRegistry.get_rule` before
+    the snapshot rules. It is independent of the active `MarketplaceRulesSnapshot`, so
+    `MarketplaceRegistry.configure(path)` with an external rules file, a reload or a failed
+    reload cannot remove Amazon.es support. The rule is not configurable through the external
+    file (its hosts, parameter allowlist and store name are constants in the code).
+  - Because the built-in rule is consulted first, an external file entry that lists
+    `amazon.es` never takes precedence over it.
 - **Registry [`MarketplaceRegistry`](file:///home/src/wishenka/items/marketplaces.py#L205-L281)**:
   - Facade over `_default_manager` providing `get_manager()`, `configure(path)`, `reload()`, `reload_if_changed()`, `reset_to_defaults()`, `register(rule)` (appends in-process extra rules preserved across snapshot reloads), `get_rule(url_or_domain)`, `clean_url(url)`, and `derive_store_name(url_or_domain)`.
   - Logs `marketplace_rule_matched` (at `DEBUG`) upon successful rule dispatch.
+  - `MarketplaceRegistry.clean_url(url)` is the cleaning entry point of the preview service
+    (`ItemPreviewService.fetch_preview`, `WISHENKA-410`): it dispatches to the matching rule's
+    `clean_url`, so rule-specific canonicalization (Amazon.es) applies. Every other built-in or
+    configured rule uses the generic cleaner, so their results are unchanged. The module-level
+    `clean_url` remains the generic cleaner; the cassette tooling still uses it (see
+    *Known limitations*).
   - When `extract_domain` returns `None`, `get_rule` treats the string as a bare domain only if it
     contains neither `://` nor `@`; otherwise there is no rule. A raw link, which may carry
     credentials, is never used as a domain.
@@ -434,7 +476,35 @@ Parses HTML documents using `BeautifulSoup4` with a multi-level fallback cascade
     legacy whole-unit helper and truncates the fraction. The preview uses the decimal helper.
   - `extract_currency` recognizes supported codes and inline labels; `normalize_currency`
     resolves the currency or falls back to `RUB`. See the pricing notes below.
-  - [`derive_store_name`](file:///home/src/wishenka/items/parser.py#L363-L391): Resolves store name via priority: OpenGraph `og:site_name` $\rightarrow$ brand $\rightarrow$ [`MarketplaceRegistry.derive_store_name`](file:///home/src/wishenka/items/marketplaces.py#L276) (configured/registered rules take precedence over static fallbacks) $\rightarrow$ `KNOWN_STORES` domain map $\rightarrow$ clean domain.
+  - [`derive_store_name`](file:///home/src/wishenka/items/parser.py#L363-L391): Resolves store name via priority: a matching rule with `store_name_overrides_page` (Amazon.es returns `"Amazon"`, ignoring `og:site_name` and brand) $\rightarrow$ OpenGraph `og:site_name` $\rightarrow$ brand $\rightarrow$ [`MarketplaceRegistry.derive_store_name`](file:///home/src/wishenka/items/marketplaces.py#L276) (configured/registered rules take precedence over static fallbacks) $\rightarrow$ `KNOWN_STORES` domain map $\rightarrow$ clean domain.
+
+#### Amazon.es fallback extraction layer (`WISHENKA-410`)
+
+Runs inside `HtmlMetadataExtractor` after the JSON-LD, OpenGraph and Microdata cascades and only
+when `MarketplaceRegistry.get_rule(base_url)` resolves to `AmazonEsRule`. Selectors target the
+desktop layout:
+
+- **Fills empty fields only**: title, price and image are requested only when the generic
+  cascade left them empty. A value found by JSON-LD, OpenGraph or Microdata is never replaced.
+- **Title**: `#productTitle` text; otherwise the `<title>` text with a leading `Amazon.es:`
+  prefix removed (ignored when nothing but `Amazon.es` is left). For Amazon.es the generic
+  "raw `<title>` as the title" step is disabled, so the `Amazon.es: ...` prefix never reaches
+  the wish title.
+- **Price**: the text of `span.a-price:not(.a-text-price) span.a-offscreen` inside the first
+  container that yields any candidate, searched in this order: `#corePrice_feature_div`,
+  `#corePriceDisplay_desktop_feature_div`, `#apex_desktop`. Nodes under a `data-a-strike`
+  ancestor (struck-through list price) are skipped and duplicates are merged.
+- **Ambiguous price becomes empty**: when there is not exactly one candidate, or the single
+  candidate looks like a range (`10,00 € - 20,00 €`), `price` stays `None` and the DEBUG event
+  `amazon_price_ambiguous` is logged. No candidates at all logs nothing.
+- **Image**: `#landingImage` `data-old-hires`, then `src`; `data:` URIs are ignored.
+- **Currency**: `normalize_currency(..., default_currency=...)` takes a new keyword-only
+  `default_currency` (default `RUB`). For Amazon.es the default is `EUR`. A currency stated by
+  the page (JSON-LD, OpenGraph, Microdata, or a symbol or code in the price text) wins over the
+  default. Other stores keep `RUB`.
+- **Failure isolation**: any exception inside the fallback is logged as `amazon_fallback_skipped`
+  (`WARNING`, with traceback) and the layer returns nothing instead of failing the extraction.
+- **Store name**: `"Amazon"`, via the rule marker described above.
 
 #### International prices and currency
 
@@ -566,7 +636,7 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
 - Invokes `UniversalInputClassifier.classify(raw_input)`:
   - For `PLAIN_TEXT`, returns manual entry preview immediately without network activity.
   - For `EXPLICIT_URL`, `IMPLICIT_URL`, and `COMPOSITE_SHARE`, first rejects a link that is `url_truncated` or for which [`sanitize_link`](file:///home/src/wishenka/items/ssrf.py#L123-L129) returns `None` (see *Rejected links* below).
-  - Otherwise cleans tracking parameters with `clean_url` and applies `sanitize_link` to the result. Every `ItemPreviewDTO.url`, including success, comes from that sanitized link, as do the initial `url_domain` and `store_name`. The fetch and the cache key keep the original link, so a link with credentials is still blocked (`ssrf_blocked`).
+  - Otherwise cleans the link with `MarketplaceRegistry.clean_url` (tracking parameters, plus rule-specific canonicalization such as Amazon.es) and applies `sanitize_link` to the result. Every `ItemPreviewDTO.url`, including success, comes from that sanitized link, as do the initial `url_domain` and `store_name`. The fetch and the cache key keep the original link, so a link with credentials is still blocked (`ssrf_blocked`).
   - After a response (success, anti-bot, HTTP error or metadata parsing failure), `url_domain` and `store_name` are derived from the host of the final response URL after redirects, falling back to the values from the sanitized link. On success, `extracted.store_name` from the page takes priority.
 - **Rejected links (`fallback_reason="invalid_url"`)**:
   - Returned before `clean_url`, the cache and any network access: `url=None`, `store_name=None`, `is_fallback=True`, and `title=classification.residual_text` (`None` for a truncated link).
@@ -579,6 +649,7 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
     - Generic WAFs: `access denied`, `waf`, `ddos-guard`.
     - Qrator anti-bot shield: `qrator`, `qrator_jsid`, `qrator-js`.
     - Russian marketplace anti-bot and CAPTCHA screens (`WISHENKA-97`): `доступ ограничен`, `доступ временно ограничен`, `почти готово`, `проверка браузера`, `подтвердите, что запросы отправляли вы, а не робот`, `smartcaptcha`, `showcaptcha` (Yandex SmartCaptcha), `firewall-container` (Avito IP firewall), `antibot-challenge`, `ozon-captcha`, `fab_chlg` (Ozon / Wildberries / Megamarket).
+    - Amazon robot-check pages (`WISHENKA-410`): `validatecaptcha` (the `/errors/validateCaptcha` form), `api-services-support@amazon`, `enter the characters you see below` (English) and `introduce los caracteres` (Spanish). Matching is a case-insensitive substring search over the body.
   - Intercepts challenges (both on `403`/`429`/`503` and `200 OK` HTML challenge pages) and emits `item_preview_anti_bot` and `anti_bot_challenge_detected` logs (including `status_code=200` for `200 OK` challenges), returning an `ItemPreviewDTO` with `is_fallback=True`, `fallback_reason="anti_bot_challenge"`, `store_name`, and `title=classification.residual_text` (preventing challenge page `<title>` text from leaking into wish titles).
 - **Comprehensive Exception Trap**:
   - SSRF violations and disallowed schemes (`SSRFBlockedError`, `InvalidUrlSchemeError`): `fallback_reason="ssrf_blocked"`.
@@ -908,12 +979,13 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
     into an explicit non-network `PreviewTransportConfig`. Normal preview still validates DNS.
     Recording and refresh use a separate pinned direct path and reject custom recorder transports.
 - **Reference Marketplace Cassette Catalog (`tests/cassettes/marketplaces/`)**:
-  - Contains 10 sanitized reference YAML cassettes covering the top-5 Russian marketplaces across two scenarios (`product` and `antibot`):
+  - Contains 12 reference YAML cassettes: 10 sanitized cassettes covering the top-5 Russian marketplaces and 2 synthetic Amazon.es cassettes, across two scenarios (`product` and `antibot`):
     - **Ozon**: `ozon_product.yaml` (`200 OK` JSON-LD `Product` + OpenGraph), `ozon_antibot.yaml` (`403 Forbidden` Cloudflare / «Доступ ограничен»).
     - **Wildberries**: `wildberries_product.yaml` (`200 OK` JSON-LD `@graph` + `AggregateOffer`), `wildberries_antibot.yaml` (`403 Forbidden` Qrator / `qrator_jsid` / «Проверка браузера»).
     - **Yandex Market**: `yandex_market_product.yaml` (`200 OK` OpenGraph + JSON-LD), `yandex_market_antibot.yaml` (`200 OK` Yandex SmartCaptcha `<title>Почти готово...</title>` / `smartcaptcha`).
     - **Avito**: `avito_product.yaml` (`200 OK` Microdata + OpenGraph), `avito_antibot.yaml` (`200 OK` Avito IP firewall `<title>Доступ ограничен: проблема с IP</title>` / `firewall-container`).
     - **Megamarket**: `megamarket_product.yaml` (`200 OK` JSON-LD `@graph` + `AggregateOffer`), `megamarket_antibot.yaml` (`503 Service Unavailable` DDoS-Guard / «Проверка браузера»).
+    - **Amazon.es** (`WISHENKA-410`, synthetic): `amazon_es_product.yaml` (`200 OK`, request `https://www.amazon.es/dp/B0ABCD1234`, desktop markup with `#productTitle`, price block and `#landingImage`), `amazon_es_antibot.yaml` (`503 Service Unavailable` robot-check page with `/errors/validateCaptcha`). Both are hand-written, not recorded from the live site (header comment in each file), because real Amazon.es responses could not be captured. The `200 OK` captcha variant is built inline in `tests/test_amazon_es_support.py`, not stored as a cassette. Do not run `--mode refresh` on them blindly: a refresh replaces the synthetic content with whatever Amazon.es serves to the shared fetcher.
 - **CLI Audit & Recording Utility (`python -m wishenka.items.cassettes`)**:
   - `--verify` (or `--mode replay`): Verifies all `*.yaml` cassettes in `--cassettes-dir` offline through `ItemPreviewService.fetch_preview`, asserting that `product` cassettes resolve with `is_fallback=False` and `antibot` cassettes degrade gracefully with `is_fallback=True`.
   - `--mode record|refresh --url <url> --output <path>` records or refreshes a cassette
@@ -1614,7 +1686,7 @@ chain without network or global DNS-cache changes. Missing interactions raise `C
 CLI commands for offline cassette verification and controlled recording/refresh:
 
 ```bash
-# Verify all 10 reference marketplace cassettes offline (product + antibot for top-5 stores)
+# Verify all 12 reference marketplace cassettes offline (product + antibot for 6 stores)
 python -m wishenka.items.cassettes --verify
 
 # Record or refresh a single marketplace cassette with automatic header/cookie/URI sanitization
@@ -1769,6 +1841,9 @@ All events are logged via structured extra dictionaries under logger names `"wis
 | :--- | :---: | :--- | :--- |
 | `marketplace_url_cleaned` | `INFO` | `url_domain`, `removed_params_count`, `removed_keys` | Stripped marketing tracking parameters from URL before fetch. `url_domain` is `null` when no host can be determined. |
 | `marketplace_rule_matched` | `DEBUG` | `store_name`, `url_domain` | Target URL matched a registered marketplace rule. |
+| `amazon_fallback_applied` | `DEBUG` | `url_domain`, `filled_fields` (subset of `title`, `price`, `image`) | Amazon.es fallback layer ran for an Amazon.es page. Emitted on every Amazon.es extraction, with an empty `filled_fields` when nothing was filled. No values are logged. |
+| `amazon_price_ambiguous` | `DEBUG` | `candidates_count`, `is_range` | Amazon.es price skipped: several candidates or a single price range. Not emitted when there is no candidate. |
+| `amazon_fallback_skipped` | `WARNING` | — (traceback attached) | Unexpected exception inside the Amazon.es fallback; the layer is skipped and extraction continues. |
 | `marketplace_rules_loaded` | `INFO` | `rules_path`, `marketplaces_count`, `tracking_prefixes_count`, `tracking_keys_count`, `tracking_value_rules_count` | Initial external marketplace & tracking rules file loaded into active snapshot. |
 | `marketplace_rules_reloaded` | `INFO` | `rules_path`, `marketplaces_count`, `tracking_prefixes_count`, `tracking_keys_count`, `tracking_value_rules_count` | External marketplace & tracking rules file hot-reloaded after `stat` change. |
 | `marketplace_rules_load_failed` | `ERROR` | `rules_path`, `error_type` | Initial load of external rules file failed; falls back to built-in defaults. |
@@ -1975,6 +2050,7 @@ In accordance with security requirements:
 - **Symptom**: `ItemPreviewDTO` returns with `is_fallback=True` and `fallback_reason="anti_bot_challenge"`.
 - **Cause**: The remote store (e.g. Ozon, Wildberries, Yandex Market, Avito, Megamarket) uses anti-scraping mitigation returning HTTP 403, 429, 503, or `200 OK` HTML/JavaScript challenge pages (`_cf_chl_opt`, `turnstile`, `qrator`, `ddos-guard`, `smartcaptcha`, `showcaptcha`, `firewall-container`, `доступ ограничен`, `почти готово`, `проверка браузера`).
 - **Resolution**: This is the expected design behavior. The frontend receives the fallback preview populated with the sanitized URL, the recognized store name, and the user's residual text (never leaking challenge page titles like `"Почти готово..."` or `"Доступ ограничен: проблема с IP"`), prompting the user to confirm or edit title and price manually. Dedicated official store APIs or headless rendering sidecars can be attached via [WISHENKA-55](https://pypost.atlassian.net/browse/WISHENKA-55).
+- **Amazon.es**: Amazon answers automated requests with a robot-check page, either `503` or `200 OK` containing `/errors/validateCaptcha`. Both degrade to the fallback preview with the canonical `https://www.amazon.es/dp/<ASIN>` link and store name `Amazon`. A normal page whose body contains a broad signature (`waf`, `turnstile`, `access denied`) is also treated as a challenge; see *Known limitations of Amazon.es support*.
 
 ### Cassette Miss During Offline Replay (`CassetteMissError`)
 - **Symptom**: Running marketplace cassette tests (`pytest tests/test_marketplace_cassettes.py` or `python -m wishenka.items.cassettes --verify`) raises `CassetteMissError: No recorded interaction for GET <uri> in cassette <path>` and logs `event="cassette_miss"`.
@@ -1991,9 +2067,17 @@ In accordance with security requirements:
 - **Cause**: The configured file is missing, unreadable, empty, contains YAML/JSON syntax errors, or fails `MarketplaceRulesFileConfig` validation (for example, `extra="forbid"` unknown keys, blank tokens, or `version != 1`). On hot-reload failure, `MarketplaceRulesManager` preserves the last valid `MarketplaceRulesSnapshot` and records `_last_failed_stat` to avoid repeated error log spam until the file changes again.
 - **Resolution**: Inspect `rules_path` and `error_type` in the error log, fix the YAML/JSON file against `MarketplaceRulesFileConfig`, and save it (updating its `stat` signature) so the next `watch_marketplace_rules` poll or `MarketplaceRegistry.reload()` applies the corrected rules.
 
+### 5b. Known limitations of Amazon.es support (`WISHENKA-410`)
+- **Selectors are unverified against live markup**: the fallback selectors and both Amazon.es cassettes are synthetic. The shared fetcher sends an iPhone User-Agent and `Accept-Language: ru-RU`, so Amazon.es may serve the mobile layout or another locale that the desktop selectors do not match; the fields then stay empty (safe degradation to manual entry). Tracked in [WISHENKA-445](https://pypost.atlassian.net/browse/WISHENKA-445).
+- **Broad `waf` signature**: `CHALLENGE_SIGNATURES` is matched as a plain substring of the whole body, so a real product page that contains `waf` (for example "waffle") can be classified as a challenge and degrade to the fallback preview. Pre-existing; tracked in [WISHENKA-444](https://pypost.atlassian.net/browse/WISHENKA-444).
+- **Non-canonical forms**: only `/dp/<ASIN>` and `/gp/product/<ASIN>` paths are canonicalized. Forms such as `/gp/offer-listing/...`, `/gp/aw/d/...` and short links (`amzn.eu`, `amzn.to`) get the generic cleanup only, and the ASIN case is not normalized. Tracked in [WISHENKA-446](https://pypost.atlassian.net/browse/WISHENKA-446).
+- **Price in INFO log**: `metadata_extraction_completed` logs the resolved price at `INFO` for all stores (pre-existing). Tracked in [WISHENKA-448](https://pypost.atlassian.net/browse/WISHENKA-448).
+- **Other Amazon domains** (`.fr`, `.it`, `.de`, `.com`, ...) and the `m.` and `smile.` subdomains of `amazon.es` are out of scope and unchanged. Cassette tooling still normalizes URIs with the generic `clean_url` ([WISHENKA-453](https://pypost.atlassian.net/browse/WISHENKA-453)).
+
 ### 6. Unresolved Product Pricing (`price` is `None`)
 - **Symptom**: Product title and store name are extracted, but `price` is returned as `None`.
 - **Cause**: The remote HTML document loads prices dynamically via client-side JavaScript or hides them in shadow DOM components without standard Schema.org JSON-LD, OpenGraph, or Microdata markup.
+- **Amazon.es**: the price is intentionally left empty when the page shows several prices or a price range (event `amazon_price_ambiguous`).
 - **Resolution**: The user can specify the price manually in the wish creation form. For high-volume stores without server-rendered markup, add store-specific JSON extraction to `wishenka.items.marketplaces`.
 
 ### 7. Upstream Timeout Handling
