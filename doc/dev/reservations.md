@@ -395,8 +395,8 @@ script that defines the swap.
   (`nextDetails.hidden = false`). Edit, move, and archive stay visible.
   A body that is not that card, including JSON, is not written by the
   shared script. `wishlist.js` replaces the card with the neutral
-  paragraph «Желание больше недоступно. Обновите страницу.» The English
-  fallback is "This wish is no longer available. Please refresh the page."
+  paragraph from `data-i18n-item-unavailable` (on a Russian page
+  «Желание больше недоступно. Обновите страницу.»).
 - **HTTP 409.** The same GET adds `notice=shortage` when the response
   text contains `available`, and `notice=refused` otherwise. The card
   does not echo `detail`. Shortage text is

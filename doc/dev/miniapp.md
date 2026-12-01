@@ -360,8 +360,9 @@ each action visible pending, success and error feedback. It adds no endpoint.
   requests (not the quick-add preview input), disables its submit buttons (or the element itself
   if it is a button) and clears `#feedback`. `htmx:afterRequest` restores them (`releasePending`).
 - `htmx:sendError`, `htmx:timeout` and `htmx:responseError` fill `#feedback` with
-  `web.common.request_failed` (from `data-i18n-request-failed` on `<body>`; English fallback in
-  the script) and `data-kind="error"`.
+  `web.common.request_failed` (from `data-i18n-request-failed` on `<body>`; the script keeps no
+  copy of the text, see [i18n.md](i18n.md#no-fallback-copies-in-js-wishenka-206)) and
+  `data-kind="error"`.
 - **Left alone**: reservation requests and any trigger inside `[data-own-feedback]`
   keep their own pending and failure messages. Answers marked `X-Reorder-Refusal`
   do too. GET requests report no failure. `app.js` does not read a receipt header
@@ -1717,12 +1718,13 @@ no globals (`toggleWishCard` is no longer a global function).
   `htmx:afterRequest` calls `window.swapWishCard(card, markup)` when the
   response text arrives. It does not call the local name. `wishlist.js`
   wraps that property. A body that is not the same `.item-card` becomes
-  `p.item-card-unavailable` «Желание больше недоступно. Обновите страницу.»
-  The English fallback is "This wish is no longer available. Please refresh
-  the page." A matching card still replaces in place. The shared script does
+  `p.item-card-unavailable` with the text of `data-i18n-item-unavailable`
+  (on a Russian page «Желание больше недоступно. Обновите страницу.»).
+  A matching card still replaces in place. The shared script does
   not write a JSON body into the card. The `htmx:responseError` listener
-  reacts only to `X-Reorder-Refusal: stale_order` (notice «Список изменился.
-  Обновляем.» in `#list-notice`, then `window.location.reload()` after
+  reacts only to `X-Reorder-Refusal: stale_order` (notice from
+  `data-i18n-list-changed`, in Russian «Список изменился. Обновляем.», in
+  `#list-notice`, then `window.location.reload()` after
   `STALE_RELOAD_DELAY_MS` = 800 ms). Both guard a missing function or `xhr`.
 - **Dialog script (`static/receipt.js`, WISHENKA-24)**: a second classic script, loaded
   `<script src="/static/receipt.js" defer>` after `wishlist.js` in `base.html`; IIFE, delegated
@@ -1737,8 +1739,8 @@ no globals (`toggleWishCard` is no longer a global function).
   per-test server and database: `tests/test_wishlist_cards_browser.py` (card toggle),
   `tests/test_wishlist_mouse_reorder_browser.py` (mouse drag-and-drop) and
   `tests/test_wishlist_touch_reorder_browser.py` (touch reorder and its cancel paths), 53 tests in
-  all, plus the nine tests of `tests/test_receipt_modal_browser.py` (WISHENKA-24) and the seven
-  tests of `tests/test_receipt_accessibility_browser.py` (WISHENKA-161, WISHENKA-221). Their
+  all, plus the 21 tests of `tests/test_receipt_modal_browser.py` (WISHENKA-24, WISHENKA-206)
+  and the seven tests of `tests/test_receipt_accessibility_browser.py` (WISHENKA-161, WISHENKA-221). Their
   design, fixtures, fidelity limits, diagnostics and mutation proof are in
   [testing.md](testing.md). The htmx used there is an offline stub and touch is synthesized, so
   neither the real htmx wiring nor a real touch stack is covered. The string and CSS guards that
@@ -1797,10 +1799,11 @@ of inline JavaScript and inline `on*` event handlers from SSR templates so a str
 - **`<body>` and `.settings-page` `data-*` contracts**:
   - `<body>` in `base.html` provides `data-viewer-identified="true"` (when authenticated/identified,
     enabling `prepareCsrf()`, `htmx:confirm` queuing, and `X-CSRF-Token` / `Idempotency-Key`
-    injection in `app.js`) and localized fallback strings: `data-i18n-prepare-error`,
+    injection in `app.js`) and the localized script messages: `data-i18n-prepare-error`,
     `data-i18n-busy-error`, `data-i18n-receipt-failure`, `data-i18n-receipt-summary`,
     `data-i18n-item-unavailable`, `data-i18n-list-changed`, and `data-i18n-request-failed` (see the
-    WISHENKA-294 section).
+    WISHENKA-294 section). These attributes are the only source of the texts for the scripts; see
+    [i18n.md](i18n.md#no-fallback-copies-in-js-wishenka-206).
   - `.settings-page` in `settings.html` provides localized strings read by `settings.js` via
     `getI18n()`: `data-i18n-saved`, `data-i18n-birthdate-source-explicit`,
     `data-i18n-invalid-birthdate`, `data-i18n-invalid-notification`, `data-i18n-state-enabled`,

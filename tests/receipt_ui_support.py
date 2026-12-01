@@ -50,6 +50,22 @@ GENERIC_FAILURE = "Не удалось сохранить отметку. Пов
 NOTHING_REMAINING_TEXT = SENTENCES["nothing_remaining"]
 STALE_CARD_TEXT = "Желание больше недоступно. Обновите страницу."
 REORDER_NOTICE = "Список изменился. Обновляем."
+# WISHENKA-206: what the receipt and stale-state situations show, per page language. Literals on
+# purpose (not read from the catalog), so an English text in the ``ru`` dictionary is caught.
+LOCALIZED_MESSAGES: dict[str, dict[str, str]] = {
+    "en": {
+        "receipt_summary": "Will mark as received: {chosen} pcs. of {remaining} remaining",
+        "receipt_failure": "Could not save the receipt. Please try again.",
+        "item_unavailable": "This wish is no longer available. Please refresh the page.",
+        "list_changed": "The list has changed. Refreshing.",
+    },
+    "ru": {
+        "receipt_summary": "Будет отмечено получено: {chosen} шт. из {remaining} оставшихся",
+        "receipt_failure": GENERIC_FAILURE,
+        "item_unavailable": STALE_CARD_TEXT,
+        "list_changed": REORDER_NOTICE,
+    },
+}
 EMPTY_LIST_TEXT = "В этом списке желаний пока нет подарков."
 GIFTED_FAILURE = "Не удалось загрузить «Подаренные». Обновите страницу."
 CABINET_MARKER = "Желание получено владельцем"

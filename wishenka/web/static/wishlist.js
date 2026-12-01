@@ -544,8 +544,7 @@
       const gone = document.createElement('p');
       gone.className = 'item-card-unavailable';
       gone.setAttribute('role', 'status');
-      gone.textContent = (document.body && document.body.getAttribute('data-i18n-item-unavailable'))
-        || 'This wish is no longer available. Please refresh the page.';
+      gone.textContent = document.body.getAttribute('data-i18n-item-unavailable') ?? '';
       card.replaceWith(gone);
     };
   }
@@ -562,8 +561,7 @@
     }
     const notice = document.getElementById('list-notice');
     if (notice) {
-      notice.textContent = (document.body && document.body.getAttribute('data-i18n-list-changed'))
-        || 'The list has changed. Refreshing.';
+      notice.textContent = document.body.getAttribute('data-i18n-list-changed') ?? '';
     }
     window.setTimeout(() => window.location.reload(), STALE_RELOAD_DELAY_MS);
   });

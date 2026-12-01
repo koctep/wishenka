@@ -349,9 +349,9 @@ make deps-browser
 ### Диалог получения (WISHENKA-24, WISHENKA-161)
 
 Модуль `tests/test_receipt_modal_browser.py` (`pytestmark = [pytest.mark.timeout(45),
-pytest.mark.browser]`, девять тестов B-1 - B-6) проверяет настоящие `receipt.js`, `wishlist.js`,
+pytest.mark.browser]`, 21 тест: девять тестов B-1 - B-6 и двенадцать WISHENKA-206) проверяет настоящие `receipt.js`, `wishlist.js`,
 разметку и CSS страницы; htmx заменён заглушкой. Заглушка не обрабатывает `hx-*`, поэтому тесты
-сами вызывают `htmx.ajax` (клик по `hx-get` кнопки карточки покрыт тестами разметки). Тесты:
+сами вызывают `htmx.ajax` (клик по `hx-get` кнопки карточки покрыт тестами разметки). Тесты B-1 - B-6:
 сводка количества и закрытие без запроса; частичное и полное получение обновляют страницу; второй
 тап не шлёт второй запрос; отказ, затем общая фраза об ошибке; `busy` оставляет диалог и
 выбранное количество; переопределение `beforeSwap` закрытое (только заголовок
@@ -364,6 +364,24 @@ pytest.mark.browser]`, девять тестов B-1 - B-6) проверяет �
 Охранный тест `test_new_browser_modules_declare_marker_and_timeout` проверяет и этот модуль
 (по маске `test_*_browser.py`), но множество `NEW_BROWSER_MODULES` по-прежнему содержит только три
 модуля WISHENKA-110.
+
+Тесты WISHENKA-206 в том же модуле проверяют сообщения скриптов: сводку количества, сбой
+сохранения, недоступную карточку и изменившийся список.
+
+- `test_*_is_localized` (восемь случаев, `en` и `ru`): язык задаётся `accept_language`,
+  проверяются `<html lang>` и точный видимый текст; в сводке нет `{` и `}`. Ожидаемые тексты
+  записаны литералами в `LOCALIZED_MESSAGES` (`tests/receipt_ui_support.py`), а не берутся из
+  `CATALOG`, чтобы английский текст в `ru`-словаре не прошёл проверку. При смене формулировки в
+  каталоге их нужно обновить.
+- `test_missing_*` (четыре теста): у `<body>` удаляется атрибут `data-i18n-*`; сообщение должно
+  быть пустым, а действие - завершиться (кнопка доступна, карточка заменена, страница
+  перезагружена). Для списка текст `#list-notice` записывается в `sessionStorage` на `pagehide`;
+  заранее поставленное значение `sentinel` позволяет отличить очистку от отсутствия записи.
+
+Статическая проверка `test_scripts_keep_no_copy_of_catalog_messages`
+(`tests/test_receipt_static_script.py`, `timeout(30)`, три случая) ищет в `app.js`,
+`receipt.js` и `wishlist.js` английские тексты каталога для ключей `BODY_MESSAGE_KEYS`. Правило:
+`doc/dev/i18n.md`, раздел «SSR Template & Script Localization».
 
 Что добавлено в заглушку (`htmx_stub.js`): `htmx:beforeSwap` получает `detail.xhr` (`status`,
 `responseText`, `getResponseHeader`), `shouldSwap` и `isError`, обработчики могут их менять;

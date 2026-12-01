@@ -32,6 +32,7 @@ from tests.receipt_ui_support import (
     seed_list,
 )
 from tests.test_wishlist_touch_reorder import strip_js_comments
+from wishenka.i18n.catalog import CATALOG
 from wishenka.items.models import InputType
 from wishenka.items.schemas import ItemPreviewDTO
 from wishenka.items.service import ItemPreviewService
@@ -248,3 +249,23 @@ def test_receipt_script_hygiene_and_wishlist_additions(env: AppEnv) -> None:
     receipt = strip_js_comments(_static(env, "receipt.js"))
     for forbidden in ("innerHTML", "eval(", "console."):
         assert forbidden not in receipt, f"receipt.js contains {forbidden!r}"
+
+
+# WISHENKA-206: texts handed to the scripts through ``<body data-i18n-*>``.
+BODY_MESSAGE_KEYS = (
+    "web.common.request_prepare_error",
+    "web.common.wish_busy_error",
+    "web.common.request_failed",
+    "web.receipt.summary_template",
+    "web.receipt.generic_failure",
+    "web.item.unavailable",
+    "web.wishlist.list_changed",
+)
+
+
+@pytest.mark.parametrize("script", ["app.js", "receipt.js", "wishlist.js"])
+def test_scripts_keep_no_copy_of_catalog_messages(env: AppEnv, script: str) -> None:
+    """The catalog is the only source: no script repeats an English text of a body attribute."""
+    source = _static(env, script)
+    copies = [key for key in BODY_MESSAGE_KEYS if CATALOG["en"][key] in source]
+    assert copies == [], f"{script} repeats catalog texts: {copies}"

@@ -34,6 +34,7 @@ from tests.browser_helpers import (
 from tests.conftest import BrowserServer
 from tests.receipt_ui_support import (
     GENERIC_FAILURE,
+    LOCALIZED_MESSAGES,
     REORDER_NOTICE,
     SENTENCES,
     STALE_CARD_TEXT,
@@ -561,5 +562,223 @@ def test_unmarked_error_neither_shows_notice_nor_reloads(
         assert _text(page, "#list-notice") == notice, "the missing-wish notice must stay"
         time.sleep(0.1)
     assert page.order() == [first, second], "the list must stay in the same order"
+    _no_external(page)
+    assert_clean_console(page)
+
+
+# --- WISHENKA-206: localized messages on en and ru pages ------------------------------------------
+
+LOCALES = ("en", "ru")
+
+
+def _assert_page_language(page: CdpPage, locale: str) -> None:
+    assert page.evaluate("document.documentElement.lang") == locale
+
+
+def _shows(selector: str, text: str) -> str:
+    """JS predicate: the element is rendered and its visible text is exactly ``text``."""
+    return (
+        f"(() => {{ const e = document.querySelector({js_str(selector)});"
+        f" return !!e && e.checkVisibility() && e.innerText.trim() === {js_str(text)}; }})()"
+    )
+
+
+def _stale_reorder(base_url: str, seeded: Seeded, page: CdpPage) -> None:
+    """Archive the last wish behind the page's back, then send an order that still names it."""
+    first, second, third = seeded.item_ids
+    page.evaluate("window.__beforeReload = true")
+    archive_item_rest(base_url, seeded, third)
+    path = f"/web/wishlists/{seeded.wishlist_id}/items/reorder"
+    page.evaluate(
+        f"void window.htmx.ajax('POST', {js_str(path)}, {{target: '#items-list', swap: 'innerHTML',"
+        f" values: {{item_ids: [{second}, {first}, {third}]}}}})"
+    )
+
+
+@pytest.mark.parametrize("locale", LOCALES)
+def test_receipt_summary_is_localized(
+    locale: str, seed_wishlist: SeedFactory, wishlist_page: PageFactory
+) -> None:
+    """The summary rebuilt by the script is in the page language and holds the real numbers."""
+    seeded = seed_wishlist(["Kettle"], quantities=[5])
+    page = wishlist_page(seeded, accept_language=locale)
+    _assert_page_language(page, locale)
+    open_receipt_dialog(page, seeded, seeded.item_ids[0])
+
+    _choose(page, 3)
+
+    expected = LOCALIZED_MESSAGES[locale]["receipt_summary"].format(chosen=3, remaining=5)
+    page.wait_for("localized summary", _shows(SUMMARY, expected))
+    shown = _text(page, SUMMARY)
+    assert "{" not in shown and "}" not in shown, shown
+    _no_external(page)
+    assert_clean_console(page)
+
+
+@pytest.mark.parametrize("locale", LOCALES)
+def test_receipt_failure_is_localized(
+    locale: str, seed_wishlist: SeedFactory, wishlist_page: PageFactory
+) -> None:
+    """A failed save shows the generic sentence in the page language."""
+    seeded = seed_wishlist(["Kettle"], quantities=[5])
+    page = wishlist_page(seeded, accept_language=locale)
+    _assert_page_language(page, locale)
+    open_receipt_dialog(page, seeded, seeded.item_ids[0])
+    page.set_bearer("bad-token", accept_language=locale)
+
+    _click(page, CONFIRM)
+
+    page.wait_for(
+        "localized failure sentence",
+        _shows(FEEDBACK, LOCALIZED_MESSAGES[locale]["receipt_failure"]),
+    )
+    _no_external(page)
+    assert_clean_console(page)
+
+
+@pytest.mark.parametrize("locale", LOCALES)
+def test_unavailable_card_is_localized(
+    locale: str,
+    wishlist_server: BrowserServer,
+    seed_wishlist: SeedFactory,
+    share_page: PageFactory,
+) -> None:
+    """The replacement of a stale giver card is in the page language."""
+    seeded = seed_wishlist(["Gone"], quantities=[1])
+    gone = seeded.item_ids[0]
+    page = share_page(seeded, as_user="viewer", accept_language=locale)
+    _assert_page_language(page, locale)
+    record_receipt(wishlist_server.base_url, seeded, gone, 1)
+
+    page.evaluate(_AFTER_REQUEST_JS % js_str(f"#item-card-{gone} form button[type=submit]"))
+
+    page.wait_for(
+        "localized unavailable text",
+        _shows(".item-card-unavailable", LOCALIZED_MESSAGES[locale]["item_unavailable"]),
+    )
+    _no_external(page)
+    assert_clean_console(page)
+
+
+@pytest.mark.parametrize("locale", LOCALES)
+def test_list_changed_notice_is_localized(
+    locale: str,
+    wishlist_server: BrowserServer,
+    seed_wishlist: SeedFactory,
+    wishlist_page: PageFactory,
+) -> None:
+    """The stale-order notice is in the page language; the page then reloads."""
+    seeded = seed_wishlist(["A", "B", "C"])
+    page = wishlist_page(seeded, accept_language=locale)
+    _assert_page_language(page, locale)
+
+    _stale_reorder(wishlist_server.base_url, seeded, page)
+
+    page.wait_for(
+        "localized stale-order notice",
+        _shows("#list-notice", LOCALIZED_MESSAGES[locale]["list_changed"]),
+    )
+    _wait_until(page, "page reloaded", "window.__beforeReload === undefined")
+    _no_external(page)
+    assert_clean_console(page)
+
+
+# --- WISHENKA-206: a missing data-i18n-* attribute shows no private copy of the text -------------
+
+
+def _drop_body_attribute(page: CdpPage, name: str) -> None:
+    """Remove a server-rendered text from ``<body>`` (it must have been there)."""
+    removed = page.evaluate(
+        f"(() => {{ const had = document.body.hasAttribute({js_str(name)});"
+        f" document.body.removeAttribute({js_str(name)}); return had; }})()"
+    )
+    assert removed, f"<body> had no {name}"
+
+
+def test_missing_summary_attribute_clears_the_line(
+    seed_wishlist: SeedFactory, wishlist_page: PageFactory
+) -> None:
+    """Without the template the summary is emptied: no script copy, no stale numbers."""
+    seeded, page = _owner_page(seed_wishlist, wishlist_page, ["Kettle"], [5])
+    open_receipt_dialog(page, seeded, seeded.item_ids[0])
+    assert _text(page, SUMMARY), "the server renders an initial summary"
+    _drop_body_attribute(page, "data-i18n-receipt-summary")
+
+    _choose(page, 3)
+
+    assert _text(page, SUMMARY) == ""
+    _no_external(page)
+    assert_clean_console(page)
+
+
+def test_missing_failure_attribute_leaves_feedback_empty(
+    seed_wishlist: SeedFactory, wishlist_page: PageFactory
+) -> None:
+    """Without the sentence a failed save stays silent, and the dialog stays usable."""
+    seeded, page = _owner_page(seed_wishlist, wishlist_page, ["Kettle"], [5])
+    open_receipt_dialog(page, seeded, seeded.item_ids[0])
+    _choose(page, 2)
+    _drop_body_attribute(page, "data-i18n-receipt-failure")
+    page.set_bearer("bad-token")
+
+    _click(page, CONFIRM)
+
+    page.wait_for(
+        "the failed attempt is finished",
+        f"document.querySelector({js_str(DIALOG)} + ' form').dataset.pending === 'false'",
+    )
+    assert len(posts_to(page, "/receipt")) == 1
+    assert page.evaluate(f"document.querySelector({js_str(CONFIRM)}).disabled") is False
+    assert page.evaluate(f"document.querySelector({js_str(SELECT)}).value") == "2"
+    assert _text(page, FEEDBACK) == ""
+    _no_external(page)
+    assert_clean_console(page)
+
+
+def test_missing_unavailable_attribute_replaces_card_with_empty_slot(
+    wishlist_server: BrowserServer, seed_wishlist: SeedFactory, share_page: PageFactory
+) -> None:
+    """Without the sentence the stale card is still replaced, by an empty element."""
+    seeded = seed_wishlist(["Gone"], quantities=[1])
+    gone = seeded.item_ids[0]
+    page = share_page(seeded, as_user="viewer", accept_language="ru")
+    _assert_script_loaded(page)
+    _drop_body_attribute(page, "data-i18n-item-unavailable")
+    record_receipt(wishlist_server.base_url, seeded, gone, 1)
+
+    page.evaluate(_AFTER_REQUEST_JS % js_str(f"#item-card-{gone} form button[type=submit]"))
+
+    page.wait_for("stale card replaced", "!!document.querySelector('.item-card-unavailable')")
+    assert page.evaluate(f"document.getElementById('item-card-{gone}')") is None
+    assert _text(page, ".item-card-unavailable") == ""
+    _no_external(page)
+    assert_clean_console(page)
+
+
+# The notice is read when the page is left, so the check does not race the delayed reload.
+_RECORD_NOTICE_ON_LEAVE_JS = """
+(() => {
+  sessionStorage.removeItem('noticeOnLeave');
+  window.addEventListener('pagehide', () => {
+    sessionStorage.setItem('noticeOnLeave', document.getElementById('list-notice').textContent);
+  });
+})()
+"""
+
+
+def test_missing_list_changed_attribute_clears_notice_and_reloads(
+    wishlist_server: BrowserServer, seed_wishlist: SeedFactory, wishlist_page: PageFactory
+) -> None:
+    """Without the sentence the notice is emptied and the stale list still reloads."""
+    seeded, page = _owner_page(seed_wishlist, wishlist_page, ["A", "B", "C"], [1, 1, 1])
+    _drop_body_attribute(page, "data-i18n-list-changed")
+    # The region starts empty: a sentinel makes "set to empty" observable.
+    page.evaluate("document.getElementById('list-notice').textContent = 'sentinel'")
+    page.evaluate(_RECORD_NOTICE_ON_LEAVE_JS)
+
+    _stale_reorder(wishlist_server.base_url, seeded, page)
+
+    _wait_until(page, "page reloaded", "window.__beforeReload === undefined")
+    assert page.evaluate("sessionStorage.getItem('noticeOnLeave')") == ""
     _no_external(page)
     assert_clean_console(page)

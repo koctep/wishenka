@@ -89,9 +89,7 @@
     const slot = card && card.querySelector('[data-giver-busy]');
     if (slot) {
       slot.hidden = false;
-      slot.textContent =
-        document.body.getAttribute('data-i18n-prepare-error') ||
-        'Could not prepare the request. Please try again.';
+      slot.textContent = document.body.getAttribute('data-i18n-prepare-error') ?? '';
     }
   }
 
@@ -412,9 +410,7 @@
       const rowXhr = evt.detail.xhr;
       const rowStatus = rowXhr ? rowXhr.status : 0;
       const busySlot = row.querySelector('[data-reservation-busy]');
-      const busyText =
-        document.body.getAttribute('data-i18n-busy-error') ||
-        'The wish is busy; the reservation was not changed. Please try again.';
+      const busyText = document.body.getAttribute('data-i18n-busy-error') ?? '';
       if (rowStatus === 503) {
         if (busySlot) {
           busySlot.hidden = false;
@@ -491,9 +487,7 @@
       const busy = card.querySelector('[data-giver-busy]');
       if (busy) {
         busy.hidden = false;
-        busy.textContent =
-          document.body.getAttribute('data-i18n-busy-error') ||
-          'The wish is busy; the reservation was not changed. Please try again.';
+        busy.textContent = document.body.getAttribute('data-i18n-busy-error') ?? '';
       }
       return;
     }
@@ -620,9 +614,7 @@
     if (!region) {
       return;
     }
-    region.textContent =
-      document.body.getAttribute('data-i18n-request-failed') ||
-      'The request failed. Check the connection and retry.';
+    region.textContent = document.body.getAttribute('data-i18n-request-failed') ?? '';
     region.setAttribute('data-kind', 'error');
   }
 

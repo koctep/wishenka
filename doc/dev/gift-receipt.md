@@ -679,9 +679,11 @@ writes `console.error` for the unswapped 4xx of other requests; that is expected
   `wishlist.js` wraps that property when it is a function. A body that is
   the same `.item-card` (same id) still replaces in place. Any other body,
   including JSON for a wish that was fully received, becomes
-  `p.item-card-unavailable` (`role="status"`). The text is «Желание больше
-  недоступно. Обновите страницу.» The English fallback is "This wish is no
-  longer available. Please refresh the page." The shared script does not
+  `p.item-card-unavailable` (`role="status"`). The text comes from
+  `data-i18n-item-unavailable` on `<body>` (on a Russian page «Желание больше
+  недоступно. Обновите страницу.»). `receipt.js` and `wishlist.js` keep no
+  copy of the catalog texts, see
+  [i18n.md](i18n.md#no-fallback-copies-in-js-wishenka-206). The shared script does not
   write that JSON body into the card. `test_stale_giver_card_is_neutral`
   covers this path and passes (WISHENKA-265).
 - **Stale reorder.** The reorder route answers 400 `Invalid item order` (JSON body unchanged)
@@ -814,8 +816,8 @@ new `wishlist.js` code.
 
 ### Browser tests and the htmx stub
 
-`tests/test_receipt_modal_browser.py` (module mark `timeout(45)` and `browser`) has nine
-browser tests: dialog summary and dismissal, partial and full receipt on the page, no second
+`tests/test_receipt_modal_browser.py` (module mark `timeout(45)` and `browser`) has 21
+browser tests. Nine cover the dialog and stale states: dialog summary and dismissal, partial and full receipt on the page, no second
 request on a second tap, refusal then generic failure, busy keeps the dialog and the quantity,
 the guarded closed `beforeSwap` override, a stale giver card, a stale reorder, and an archive
 of a wish that is not on the list
@@ -825,6 +827,11 @@ card order, and no page reload. It does not wait for `htmx:responseError`. The h
 `record_receipt`,
 `archive_item_rest`, `open_receipt_dialog`, `posts_to`, `scroll_to` in
 `tests/browser_helpers.py`. See [testing.md](testing.md).
+
+The other twelve (WISHENKA-206) cover the script messages: the receipt summary, the save
+failure, the unavailable card and the changed list, each on an `en` and a `ru` page (expected
+texts in `LOCALIZED_MESSAGES` of `tests/receipt_ui_support.py`), and the same four situations
+with the `<body>` attribute removed, where the message is empty.
 
 The tests run the own stub `tests/browser_assets/htmx_stub.js`, not real htmx, and the stub does
 not process `hx-*` attributes, so the tests start flows with `htmx.ajax`. The stub was extended
@@ -1063,7 +1070,8 @@ via `test_get_modal_select_max_boundary` in WISHENKA-222, refusals by reason, bu
 reason table, logging), `test_receipt_card_ui.py` (owner card, button, archive texts, stale
 archive and restore, giver guard, stale reorder header), `test_gifted_section_ui.py`,
 `test_cabinet_received_marker.py`, `test_receipt_static_script.py` (script served and ordered,
-inline script hash, closed reason set, no inline handlers), `test_receipt_ui_observability.py`
+inline script hash, closed reason set, no inline handlers, no copies of catalog texts in the
+scripts), `test_receipt_ui_observability.py`
 (full-flow log scan), `test_receipt_undo_correction_repro.py` (WISHENKA-153: service, notices,
 JSON `DELETE`/`PATCH`, and UI edit/cancel modals), `test_receipt_undo_correction_edge_cases.py`
 (WISHENKA-217: idempotency replay/conflict on JSON `DELETE`/`PATCH` and UI `edit`/`cancel`,

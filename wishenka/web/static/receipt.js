@@ -35,8 +35,6 @@
     '[data-receipt-modal] .btn-receipt-confirm',
     '[data-receipt-modal] [data-modal-close]',
   ].join(', ');
-  const DEFAULT_GENERIC_FAILURE = 'Could not save the receipt. Please try again.';
-  const DEFAULT_SUMMARY_TEMPLATE = 'Will mark as received: {chosen} pcs. of {remaining} remaining';
   /** Closed set of refusal reasons the server marks (mirrors the JSON route table plus busy). */
   const REFUSAL_REASONS = new Set([
     'quantity_invalid',
@@ -203,8 +201,7 @@
     if (!line) {
       return;
     }
-    const tpl = (document.body && document.body.getAttribute('data-i18n-receipt-summary'))
-      || DEFAULT_SUMMARY_TEMPLATE;
+    const tpl = document.body.getAttribute('data-i18n-receipt-summary') ?? '';
     line.textContent = tpl
       .replace('{chosen}', String(quantity))
       .replace('{remaining}', String(remaining));
@@ -326,9 +323,7 @@
       }
       const feedback = document.getElementById(FEEDBACK_ID);
       if (feedback && feedback.textContent.trim() === '') {
-        const genericFailure =
-          document.body && document.body.getAttribute('data-i18n-receipt-failure');
-        feedback.textContent = genericFailure || DEFAULT_GENERIC_FAILURE;
+        feedback.textContent = document.body.getAttribute('data-i18n-receipt-failure') ?? '';
       }
     }
     focusDialog();
