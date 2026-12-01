@@ -302,7 +302,53 @@ label { display: block; margin: .5rem 0; }
 }
 .history-error { margin: 0 0 .5rem; color: var(--danger); font-weight: 600; }
 .history-empty-action { margin: .75rem 0 0; max-width: 100%; overflow-wrap: anywhere; }
+.deleted-section {
+  background: var(--surface);
+}
+.deleted-section--error {
+  border-color: var(--danger);
+  border-left-color: var(--danger);
+}
+.deleted-wishlist-card {
+  background: var(--surface-subtle);
+  border-style: dashed;
+  border-color: var(--muted-border);
+}
+.deleted-wishlist-card .wishlist-card-title {
+  color: var(--ink);
+}
 .deleted-meta { margin-left: 0; flex-shrink: 0; }
+.deleted-error {
+  margin: 0 0 .5rem;
+  color: var(--danger);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+#app button.deleted-retry,
+#app button.wishlist-card-restore {
+  margin: 0;
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+  border-color: var(--muted-border);
+  color: var(--ink);
+  font-weight: 600;
+}
+#app button.deleted-retry:hover:not(:disabled),
+#app button.wishlist-card-restore:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-dark);
+}
+#app button.deleted-retry:disabled,
+#app button.wishlist-card-restore:disabled {
+  background: #ece6e9;
+  border-color: #a7979e;
+  color: #5d5056;
+  cursor: not-allowed;
+}
 .empty-state {
   padding: .75rem; border-radius: .75rem; background: var(--surface-subtle);
   border: 1px dashed var(--border-subtle);

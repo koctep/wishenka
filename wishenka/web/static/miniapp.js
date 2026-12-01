@@ -283,10 +283,10 @@ function formatDate(iso) {
 }
 function renderSectionHeader(section, title, count, subtitle) {
   const header = node('div', '', {class: 'wishlist-section-header'});
-  header.append(
-    node('h2', title),
-    node('span', String(count), {class: 'section-count'})
-  );
+  header.append(node('h2', title));
+  if (count !== null && count !== undefined) {
+    header.append(node('span', String(count), {class: 'section-count'}));
+  }
   section.append(header);
   if (subtitle) {
     section.append(node('p', subtitle, {class: 'section-subtitle'}));
@@ -461,6 +461,87 @@ async function showHistory() {
   }
   status('');
 }
+async function loadDeletedWishlists() {
+  try {
+    const items = await api('/api/wishlists/deleted');
+    return {ok: true, items: Array.isArray(items) ? items : []};
+  } catch (error) {
+    return {ok: false, error};
+  }
+}
+
+function deletedWishlistCard(l) {
+  const card = node('div', '', {class: 'wishlist-card deleted-wishlist-card'});
+  const header = node('div', '', {class: 'wishlist-card-header'});
+  header.append(
+    node('h3', l.name || t('miniapp.common.untitled_wishlist'), {
+      class: 'wishlist-card-title'
+    }),
+    node('span', t('miniapp.deleted.days_left', {days: l.days_remaining}), {
+      class: 'history-time deleted-meta'
+    })
+  );
+  card.append(header);
+  const restoreBtn = button(t('miniapp.deleted.restore'), pending(async () => {
+    try {
+      await api(`/api/wishlists/${l.id}/restore-deleted`, {method: 'POST'});
+      await showHome();
+      status(t('miniapp.deleted.restored'), 'success');
+    } catch (err) {
+      if (err && err.status === 410) {
+        await showHome();
+        status(t('miniapp.deleted.expired'), 'error');
+      } else {
+        status(t('miniapp.deleted.restore_failed'), 'error');
+      }
+    }
+  }, t('miniapp.deleted.restoring')), 'wishlist-card-restore');
+  const actions = node('div', '', {class: 'wishlist-card-actions'});
+  actions.append(restoreBtn);
+  card.append(actions);
+  return card;
+}
+
+function renderDeletedSectionContent(section, result, token) {
+  if (token !== homeRenderToken) return;
+  if (result.ok && result.items.length === 0) {
+    section.remove?.();
+    return;
+  }
+  const deletedTitle = t('miniapp.deleted.heading');
+  section.replaceChildren();
+  const classes = (section.getAttribute('class') || '').split(/\s+/)
+    .filter(name => name && name !== 'deleted-section--error');
+  if (!result.ok) classes.push('deleted-section--error');
+  section.setAttribute('class', classes.join(' '));
+  if (!result.ok) {
+    renderSectionHeader(section, deletedTitle, null, t('miniapp.home.deleted_sub'));
+    const retryBtn = button(
+      t('miniapp.deleted.retry'),
+      pending(async () => {
+        const nextResult = await loadDeletedWishlists();
+        // Another screen owns the status line once this section is gone.
+        if (token !== homeRenderToken || section.isConnected === false) return;
+        status('');
+        renderDeletedSectionContent(section, nextResult, token);
+      }, t('miniapp.deleted.retrying')),
+      'deleted-retry'
+    );
+    section.append(
+      node('p', t('miniapp.deleted.load_failed'), {class: 'deleted-error', role: 'alert'}),
+      retryBtn
+    );
+    return;
+  }
+  renderSectionHeader(
+    section,
+    deletedTitle,
+    result.items.length,
+    t('miniapp.home.deleted_sub')
+  );
+  result.items.forEach(l => section.append(deletedWishlistCard(l)));
+}
+
 let homeRenderToken = 0;
 function goHome() {
   const done = showHome();
@@ -631,10 +712,10 @@ async function showHome() {
   root.append(nav);
   status(t('nav.loading'), 'pending');
   try {
-    const [lists, favs, deletedLists] = await Promise.all([
+    const [lists, favs, deletedResult] = await Promise.all([
       api('/api/wishlists'),
       api('/api/favorites').catch(() => []),
-      api('/api/wishlists/deleted').catch(() => [])
+      loadDeletedWishlists()
     ]);
     if (token !== homeRenderToken) return;
 
@@ -735,51 +816,15 @@ async function showHome() {
     }
     root.append(favSection);
 
-    // Recently deleted section (owner-only, within retention window)
-    if (Array.isArray(deletedLists) && deletedLists.length > 0) {
+    // Recently deleted section (owner-only, within retention window, or load error state)
+    if (!deletedResult.ok || deletedResult.items.length > 0) {
       const deletedTitle = t('miniapp.deleted.heading');
       const deletedSection = node('section', '', {
         'aria-label': deletedTitle,
         role: 'region',
         class: 'wishlist-section deleted-section wishlist-section--deleted'
       });
-      renderSectionHeader(
-        deletedSection,
-        deletedTitle,
-        deletedLists.length,
-        t('miniapp.home.deleted_sub')
-      );
-      deletedLists.forEach(l => {
-        const card = node('div', '', {class: 'wishlist-card deleted-wishlist-card'});
-        const header = node('div', '', {class: 'wishlist-card-header'});
-        header.append(
-          node('h3', l.name || t('miniapp.common.untitled_wishlist'), {
-            class: 'wishlist-card-title'
-          }),
-          node('span', t('miniapp.deleted.days_left', {days: l.days_remaining}), {
-            class: 'history-time deleted-meta'
-          })
-        );
-        card.append(header);
-        const restoreBtn = button(t('miniapp.deleted.restore'), pending(async () => {
-          try {
-            await api(`/api/wishlists/${l.id}/restore-deleted`, {method: 'POST'});
-            await showHome();
-            status(t('miniapp.deleted.restored'), 'success');
-          } catch (err) {
-            if (err && err.status === 410) {
-              await showHome();
-              status(t('miniapp.deleted.expired'), 'error');
-            } else {
-              status(t('miniapp.deleted.restore_failed'), 'error');
-            }
-          }
-        }, t('miniapp.deleted.restoring')), 'wishlist-card-restore');
-        const actions = node('div', '', {class: 'wishlist-card-actions'});
-        actions.append(restoreBtn);
-        card.append(actions);
-        deletedSection.append(card);
-      });
+      renderDeletedSectionContent(deletedSection, deletedResult, token);
       root.append(deletedSection);
     }
     try {

@@ -567,6 +567,37 @@ make test-serial PYTEST_ARGS="tests/test_visual_identity_browser.py"
 make test-serial PYTEST_ARGS="tests/test_home_overview_ui.py tests/test_home_overview_browser.py"
 ```
 
+### Тесты раздела недавно удалённых вишлистов (WISHENKA-203)
+
+Поведение раздела:
+[miniapp.md](miniapp.md#recently-deleted-wishlists-owner-restore).
+
+`tests/test_deleted_wishlists_browser.py` (`pytestmark = [pytest.mark.timeout(45),
+pytest.mark.browser]`, настоящий Chromium, 12 тест-кейсов в 5 функциях, все в `en` и `ru`):
+
+- сбой загрузки (HTTP 500 и обрыв сети): ошибка и кнопка повтора, свои списки на месте;
+  заблокированная кнопка во время повтора, затем карточка удалённого списка;
+- успешный повтор с пустым ответом убирает раздел;
+- два неудачных повтора подряд оставляют рабочую кнопку и пустой `#status`;
+- восстановление: блокировка кнопки без второго `POST`, разблокировка после HTTP 500, успех;
+- HTTP 410: сообщение об истечении срока и обновление главного экрана.
+
+Сбои имитирует обёртка над `window.fetch` (`FETCH_WRAPPER_PRELOAD`), подключаемая через
+`preload_script`. Режимы задаются в `window.__dw` (`listMode`, `restoreMode`); режим `hold`
+задерживает ответ до вызова `releaseList()` или `releaseRestore()`, поэтому тестам не нужны
+паузы по времени.
+
+Не покрыты: уход с экрана во время повтора, сохранность разделов совместных и избранных списков
+при сбое, фокус клавиатуры и широкие экраны.
+
+Изменения `showHome()` проверяйте и на Node-стендах: в них нет `classList` и `childNodes`.
+
+```bash
+make test-serial PYTEST_ARGS="tests/test_deleted_wishlists_browser.py \
+  tests/test_wishlist_deleted_restore.py tests/test_home_overview_ui.py \
+  tests/test_wishlist_delete_ui.py"
+```
+
 ### Тесты экрана личных настроек (WISHENKA-291)
 
 Архитектура, id и селекторы экрана:

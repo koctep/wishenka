@@ -369,6 +369,9 @@ def test_deleted_i18n_keys_and_miniapp_ui_wiring() -> None:
         "miniapp.deleted.restored",
         "miniapp.deleted.expired",
         "miniapp.deleted.restore_failed",
+        "miniapp.deleted.load_failed",
+        "miniapp.deleted.retry",
+        "miniapp.deleted.retrying",
     }
     for locale in ("en", "ru"):
         for key in expected_keys:

@@ -141,8 +141,8 @@ pages (`.settings-page`, wishlist views, and `invite_preview.html`):
   - Additive Home surface and border tokens (`WISHENKA-289`): `--surface-subtle` (`#fffafd`,
     card and empty-state surface), `--border-subtle` (`#edd8e0`, section, card, and reservations
     card borders), `--accent-soft` (`#fff0f4`, `.section-count`, `.wishlist-card-open`, and
-    `.reservations-card:hover` fill), and `--muted-border` (`#d5c1ca`, dashed `.deleted-section`
-    and `.wishlist-card-remove` borders).
+    `.reservations-card:hover` fill), and `--muted-border` (`#d5c1ca`, dashed `.deleted-section`,
+    `.wishlist-card-remove`, `.deleted-retry`, and `.wishlist-card-restore` borders).
   - Structural tokens: `--touch-target` (`44px`), `--content-width` (`42rem`), `--receipt-height`
     (`90vh`), `--layer-drag` (`10`), `--layer-quick-add` (`40`), `--layer-receipt` (`100`), and
     `--layer-modal` (`100`).
@@ -242,7 +242,8 @@ the fixed quick-add bar so dark Telegram themes never mix with light-shell foreg
   - Scoped Home action classes (`WISHENKA-289`): `'home-nav-action'` on `showHome` Viewing history
     button (paired with `a.settings-link.home-nav-action`), `'wishlist-card-open'` on
     `wishlistCard` primary open button, `'wishlist-card-remove'` on Favorites subordinate bookmark
-    removal button, and `'wishlist-card-restore'` on Recently deleted restore button.
+    removal button, `'wishlist-card-restore'` on Recently deleted restore button, and
+    `'deleted-retry'` on its load-error retry button.
   - Default secondary (`className = ''`): Back, Copy link, Cancel, role toggle, revoke/replace
     link buttons, and detail-screen favorite toggle actions.
 - **`wishenka/web/templates/settings.html`**:
@@ -336,7 +337,8 @@ each action visible pending, success and error feedback. It adds no endpoint.
   `(event, element)`.
 - **Guarded controls**: create wishlist (the creation form's Create button), remove favorite
   (home), restore deleted wishlist (home,
-  message `miniapp.deleted.restoring`), restore archived wishlist, favorite toggle, member
+  message `miniapp.deleted.restoring`), retry loading deleted wishlists (home, message
+  `miniapp.deleted.retrying`), restore archived wishlist, favorite toggle, member
   remove, role change, revoke invite, reset public link. History clearing and the settings form
   keep their own existing pending state.
 - **Create-button scope**: the home button only opens the creation form. The
@@ -1032,8 +1034,8 @@ via `node()` (`textContent` only, never `innerHTML`):
 #### Direct-Child Wishlist Sections & Role Precedence Deduplication
 
 `showHome()` fetches `/api/wishlists`, `/api/favorites` (`.catch(() => [])`), and
-`/api/wishlists/deleted` (`.catch(() => [])`) in parallel via `Promise.all` and attaches each
-category as a direct-child `<section role="region" aria-label="...">` of `#app`:
+`/api/wishlists/deleted` (`loadDeletedWishlists()`) in parallel via `Promise.all` and attaches
+each category as a direct-child `<section role="region" aria-label="...">` of `#app`:
 
 1. **My wishlists (`.wishlist-section.wishlist-section--owned`)**: active wishlists where
    `l.role === 'owner'` (`border-left: 4px solid var(--accent)`).
@@ -1042,13 +1044,14 @@ category as a direct-child `<section role="region" aria-label="...">` of `#app`:
 3. **Favorites (`.wishlist-section.wishlist-section--favorites`)**: external bookmarked wishlists
    filtered by `pureFavs` (`border-left: 4px solid var(--focus)`).
 4. **Recently deleted (`.wishlist-section.deleted-section.wishlist-section--deleted`)**: rendered
-   conditionally only when `Array.isArray(deletedLists) && deletedLists.length > 0` (completely
-   omitted when empty), styled with `border-style: dashed; border-color: var(--muted-border);
-   border-left: 4px solid var(--muted);`.
+   when the deleted lists loaded and are non-empty, or when loading them failed (error state with
+   a retry button). It is omitted only after a successful load that returned no lists. See
+   [Recently Deleted Wishlists](#recently-deleted-wishlists-owner-restore).
 
 Each section opens with `renderSectionHeader(section, title, count, subtitle)`, which appends
 `<div class="wishlist-section-header">` (`<h2>` + `<span class="section-count">`) and
-`<p class="section-subtitle">`.
+`<p class="section-subtitle">`. When `count` is `null` or `undefined`, the counter is omitted
+(used by the deleted-section error state, where the number of lists is unknown).
 
 **Role Badges & Precedence Deduplication (`owner > admin > member > favorite`)**:
 
@@ -1108,13 +1111,55 @@ class="wishlist-card">` (`flex-direction: column` under `#app .wishlist-card`):
 
 #### Recently Deleted Wishlists (Owner Restore)
 
-When the authenticated caller owns soft-deleted wishlists that the shared
-retention comparison still treats as restorable, `showHome()` renders
-`.wishlist-section.deleted-section.wishlist-section--deleted` (`miniapp.deleted.heading`,
-`miniapp.home.deleted_sub`). `GET /api/wishlists/deleted` uses the same period
-and the same `is_retention_expired` comparison as delete and restore. The usual
-period is 30 days (`WISHENKA_WISHLIST_RETENTION_DAYS`). An ended window is
-`410` with `detail.code` `retention_expired`:
+##### Overview
+
+The home screen lists the caller's own soft-deleted wishlists that can still be restored.
+`GET /api/wishlists/deleted` uses the same period and the same `is_retention_expired` comparison
+as delete and restore. The usual period is 30 days (`WISHENKA_WISHLIST_RETENTION_DAYS`). An
+ended window is `410` with `detail.code` `retention_expired`.
+
+A failed load is shown to the user and can be retried in place (WISHENKA-203). It does not hide
+the section and does not affect the other home sections.
+
+##### Architecture (`miniapp.js`)
+
+- **`loadDeletedWishlists()`**: calls `GET /api/wishlists/deleted` and never rejects. It returns
+  `{ok: true, items}` (a non-array body becomes `[]`) or `{ok: false, error}`. Because it never
+  rejects, it cannot fail the `Promise.all` in `showHome()`.
+- **`showHome()`**: creates the section (`role="region"`, `aria-label` from
+  `miniapp.deleted.heading`) when `!result.ok || result.items.length > 0`.
+- **`renderDeletedSectionContent(section, result, token)`**: fills or refills that section, both
+  on the first render and after a retry. It does nothing when `token !== homeRenderToken`.
+- **`deletedWishlistCard(list)`**: builds one card and owns the restore handler.
+
+| Load result | Section content |
+| --- | --- |
+| Success, non-empty | Header with `.section-count`, subtitle, one card per list. |
+| Success, empty | No section. A retry that returns `[]` removes the existing one. |
+| Failure | `.deleted-section--error`, header without a counter, subtitle, error, retry button. |
+
+The error is `<p class="deleted-error" role="alert">` (`miniapp.deleted.load_failed`), followed by
+`<button class="deleted-retry">` (`miniapp.deleted.retry`). All HTTP statuses and network errors
+show the same text, and the client does not log them.
+
+The section's modifier class is edited with `getAttribute` / `setAttribute`, and removal is
+`section.remove?.()`, because the Node fake-DOM test harnesses have no `classList` and not all
+of them implement `remove`.
+
+##### Usage
+
+Retry:
+
+- The button uses `pending()`: it is disabled with `aria-busy="true"`, and `#status` shows
+  `miniapp.deleted.retrying`.
+- Only the deleted lists are requested again. Active, collaborating, and favorite lists are not
+  reloaded.
+- When the request finishes, `#status` is cleared and the section is redrawn from the new result.
+  A repeated failure builds a new error block and a new retry button.
+- If the home render is stale (`homeRenderToken` changed) or the section is detached, the result
+  is dropped and `#status` is left alone.
+
+Cards and restore:
 
 - Each `.wishlist-card.deleted-wishlist-card` renders `.wishlist-card-header` with
   `<h3 class="wishlist-card-title">` (`l.name || t('miniapp.common.untitled_wishlist')`) and
@@ -1124,9 +1169,56 @@ period is 30 days (`WISHENKA_WISHLIST_RETENTION_DAYS`). An ended window is
 - Clicking restore disables the button, announces `miniapp.deleted.restoring`, sends
   `POST /api/wishlists/{id}/restore-deleted` with the session CSRF token, refreshes `showHome()`,
   and announces `miniapp.deleted.restored`.
-- If the window has ended before submission (`410` `retention_expired`),
-  `showHome()` refreshes and announces `miniapp.deleted.expired`; on other errors
-  the button re-enables and announces `miniapp.deleted.restore_failed`.
+- If the window has ended before submission (`410`), `showHome()` refreshes and announces
+  `miniapp.deleted.expired`; on other errors the button re-enables, the card stays, and the page
+  announces `miniapp.deleted.restore_failed`.
+
+##### Configuration
+
+- `WISHENKA_WISHLIST_RETENTION_DAYS`: the retention period described above. The retry and error
+  states add no settings.
+- Localization keys added by WISHENKA-203 (`wishenka/i18n/catalog.py`):
+
+| Key | EN | RU |
+| --- | --- | --- |
+| `miniapp.deleted.load_failed` | Could not load recently deleted wishlists. | Не удалось загрузить недавно удалённые вишлисты. |
+| `miniapp.deleted.retry` | Try again | Повторить |
+| `miniapp.deleted.retrying` | Retrying... | Повторная загрузка... |
+
+- Styles (`miniapp.css`):
+  - `.wishlist-section--deleted` gives the dashed border and the left accent;
+    `.deleted-section` sets the `--surface` background.
+  - `.deleted-section--error` turns the section border to `--danger`.
+  - `.deleted-wishlist-card` has a `--surface-subtle` background and a dashed border. Its
+    `border-color` is overridden by `#app .wishlist-card` (`--border-subtle`).
+  - `.deleted-error` is bold `--danger` text that wraps long words.
+  - `#app button.deleted-retry` and `#app button.wishlist-card-restore` are secondary buttons of
+    at least `--touch-target`. The `#app` specificity also outranks `button:disabled`, so these
+    two classes repeat the disabled colours in their own `:disabled` rule.
+  - `miniapp.css` has no dark theme.
+
+##### Troubleshooting
+
+- **"Could not load recently deleted wishlists."**: inspect the `GET /api/wishlists/deleted`
+  response in the browser network panel. A database failure is logged by the server as
+  `wishlist_store_error`; a successful call logs `wishlist_deleted_listed` with `count`. A
+  network failure may leave no server log at all.
+- **No deleted section at all**: the load succeeded and returned no lists, or the whole home
+  load failed (`miniapp.home.load_failed`, for example when `GET /api/wishlists` fails).
+- **A disabled retry or restore button looks enabled**: check the
+  `#app button...:disabled` rule; the global `button:disabled` rule is not enough here.
+
+##### Known Limits
+
+- `showList()` and `showHistory()` do not advance `homeRenderToken`. A retry that finishes while
+  `showList()` is still loading can clear its loading status
+  ([WISHENKA-387](https://pypost.atlassian.net/browse/WISHENKA-387)).
+- Keyboard focus is not kept after a retry or restore
+  ([WISHENKA-386](https://pypost.atlassian.net/browse/WISHENKA-386)).
+- The base button styles and the card border override are tracked in
+  [WISHENKA-388](https://pypost.atlassian.net/browse/WISHENKA-388), a separate module for this
+  code in [WISHENKA-389](https://pypost.atlassian.net/browse/WISHENKA-389), and a dark theme in
+  [WISHENKA-390](https://pypost.atlassian.net/browse/WISHENKA-390).
 
 #### Home Overview Localization Keys (`wishenka/i18n/catalog.py`)
 
