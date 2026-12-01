@@ -30,5 +30,9 @@ jobs:
           make deps-browser
 
       - name: Run Quality Gate (make check)
+        env:
+          # Hosted runners are slower than a developer machine; the Makefile default stays 600.
+          TEST_WALL_LIMIT: "1200"
+          PYTEST_ARGS: "--durations=25"
         run: |
           make check

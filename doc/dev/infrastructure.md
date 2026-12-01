@@ -230,7 +230,7 @@ curl http://localhost:8000/healthz
 2. **Set up Python 3.12**: развертывание среды Python 3.12 с кэшированием pip-зависимостей (`actions/setup-python@v5`).
 3. **Install dependencies**: вызов `make deps` для установки проекта и dev-пакетов.
 4. **Install browser for UI tests**: вызов `make deps-browser`: проверяет браузер, предустановленный в образе `ubuntu-latest` (или управляемом кэше); при отсутствии подходящего браузера скачивает Chrome for Testing в пользовательский кэш через `python -m tests.browser_provision` (см. [testing.md](testing.md)).
-5. **Run Quality Gate**: вызов `make check`, который последовательно проверяет форматирование, линтер, строгую типизацию Mypy и запускает тесты Pytest параллельно (`pytest-xdist`); число воркеров определяется по числу ядер и памяти раннера, время на `ubuntu-latest` ещё не измерено (раздел «Параллельный запуск тестов (WISHENKA-166)» в [testing.md](testing.md)).
+5. **Run Quality Gate**: вызов `make check`, который последовательно проверяет форматирование, линтер, строгую типизацию Mypy и запускает тесты Pytest параллельно (`pytest-xdist`); число воркеров определяется по числу ядер и памяти раннера, время всего прогона на `ubuntu-latest` ещё не измерено, поэтому шаг задаёт `TEST_WALL_LIMIT=1200` (локально по умолчанию 600 с) и `PYTEST_ARGS=--durations=25` (раздел «Параллельный запуск тестов (WISHENKA-166)» в [testing.md](testing.md)).
 
 Browser UI-тесты в CI не пропускаются: при отсутствии браузера они завершаются ошибкой, а `WISHENKA_SKIP_BROWSER_TESTS=1` в CI игнорируется.
 

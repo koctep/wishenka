@@ -100,10 +100,10 @@ async def test_retention_purge_and_cleanup_cycle_structured_logging(
             db,
             "INSERT INTO reminder_outbox "
             "(occurrence_key, kind, user_id, birthday_id, revision, event_date, status, "
-            "attempts, next_attempt_at) "
+            "attempts, next_attempt_at, updated_at) "
             "VALUES ('bday:99:1:2029-01-01:7', 'birthday', 101, NULL, 1, '2029-01-01', 'sent', "
-            "1, ?)",
-            (old_epoch,),
+            "1, ?, ?)",
+            (old_epoch, old_epoch),
         )
 
         caplog.clear()

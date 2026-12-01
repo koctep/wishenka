@@ -245,9 +245,10 @@ async def test_purge_finished_cleans_terminal_reminder_outbox_rows(
                 db,
                 "INSERT INTO reminder_outbox "
                 "(id, occurrence_key, kind, user_id, list_id, item_id, event_date, status, "
-                "attempts, next_attempt_at, claim_token) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                row,
+                "attempts, next_attempt_at, claim_token, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                # updated_at drives retention; seed it with the same age as next_attempt_at.
+                (*row, row[9]),
             )
 
         notice_store = NoticeStore(store, env.settings)

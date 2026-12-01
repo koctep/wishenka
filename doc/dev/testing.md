@@ -182,6 +182,10 @@ CLI `python -m tests.browser_support` и `make deps-browser` opt-out не учи
 ### CI
 
 В `.github/workflows/ci.yml` шаги идут в порядке `make deps`, `make deps-browser`, `make check`.
+Шаг `make check` задаёт переменные окружения `TEST_WALL_LIMIT=1200` (локальный предел по
+умолчанию остаётся 600 с) и `PYTEST_ARGS=--durations=25` (25 самых медленных фаз тестов в логе).
+Сводка `--durations` печатается только если прогон дошёл до конца: при остановке по пределу
+времени её не будет.
 Отдельная установка браузера не выполняется: используется браузер, предустановленный в образе
 `ubuntu-latest` (это подвижный алиас, набор ПО образа может измениться без коммита). Если на раннере
 нет подходящего браузера, шаг `make deps-browser` завершается кодом `2` или `3` с сообщением.
@@ -1223,7 +1227,7 @@ make check                                   # make analyze + параллель
 | `WISHENKA_TEST_WORKERS` | положительное целое | не задан | Явное число воркеров вместо расчёта (только при `-n auto`, предупреждение медленного хранилища не печатается). Нецелое значение и `0` молча игнорируются. На раннере GitLab (`GITLAB_CI=true`) и GitHub Actions (`GITHUB_ACTIONS=true`) расчёт сам не превышает 2, пока эта переменная не задана. |
 | `PYTEST_JOBS` | `auto`, число, `0` | `auto` | Значение `-n`. Число отключает хук ограничения; `0` без xdist. |
 | `PYTEST_ARGS` | любые аргументы pytest | пусто | Добавляются к команде. |
-| `TEST_WALL_LIMIT` | секунды | `600` | Предел времени всего `make test` (`timeout -k 30`). Это защита от зависания, не тайм-аут теста. Если команды `timeout` нет, защиты нет. |
+| `TEST_WALL_LIMIT` | секунды | `600` (в CI `1200`) | Предел времени всего `make test` (`timeout -k 30`). Это защита от зависания, не тайм-аут теста. Если команды `timeout` нет, защиты нет. |
 
 Пороги в коде (не настраиваются, `tests/xdist_support.py`, `tests/conftest.py`):
 
@@ -1471,7 +1475,9 @@ make test PYTEST_JOBS=0 PYTEST_ARGS="tests/test_notice_store_transaction_repro.p
   свежих и активных по циклу (`event_date >= today_utc`) записей.
 - `test_reminder_outbox_has_updated_at_column_index_and_coalesce_retention` — проверяет наличие
   колонки `reminder_outbox.updated_at`, индекса `idx_reminder_outbox_status_updated` и фильтрацию
-  хранения по `COALESCE(updated_at, next_attempt_at)`.
+  хранения напрямую по `updated_at`: строка с `updated_at IS NULL` не удаляется (без `COALESCE`,
+  WISHENKA-257). Тесты, которые вставляют терминальные строки напрямую и ждут их удаления, должны
+  задавать `updated_at`.
 
 ### `tests/test_wishenka_183_updated_at.py`
 
