@@ -635,7 +635,9 @@ and the form is enough). Product wording: `in-docs/spec.md` 4.2 and UC-01.
 
 - **Client rules** (`wishlistNameDecision`, shared with `settingsForm`): edge spaces are
   the characters Python `str.isspace()` removes. The client does not call
-  `String.prototype.trim`, so U+FEFF is not treated as a space. After that trim the name
+  `String.prototype.trim`, so U+FEFF is not treated as a space.
+  `tests/test_miniapp_space_parity.py` guards this set against `str.isspace()` (needs `node`;
+  see [testing.md](testing.md), WISHENKA-349). After that trim the name
   must include a visible character and be at most `NAME_MAX_CODE_POINTS` (255) code
   points. Missing, blank, and invisible-only names (U+200B, U+2060, U+FEFF, U+200E,
   U+200F, including a long run of only those marks) use

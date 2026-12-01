@@ -828,6 +828,46 @@ make test PYTEST_JOBS=2 PYTEST_ARGS='tests/test_settings_switch_browser.py -q'
 
 Полный набор для этой заметки не запускался.
 
+### Паритет краевых пробелов Mini App и Python (WISHENKA-349)
+
+`PYTHON_SPACES` в `wishenka/web/static/miniapp.js` — ручная копия набора символов, которые
+удаляет `str.isspace()`. `tests/test_miniapp_space_parity.py` (`timeout(30)`, без маркера
+`browser`) загружает поставляемый скрипт в Node VM и подаёт в настоящий `stripEdgeSpaces`
+каждую кодовую точку `U+0000..U+10FFFF` по обе стороны буквы. Набор удалённых точек должен
+совпадать с набором `str.isspace()` того интерпретатора, на котором идёт тест. Эталон —
+`str.isspace()`.
+
+Нужен `node` в `PATH`. Без него тест падает, а не пропускается. CI
+(`.github/workflows/ci.yml`) отдельно Node не устанавливает и версию не фиксирует.
+
+```bash
+.venv/bin/python -m pytest tests/test_miniapp_space_parity.py
+```
+
+Что делать при падении:
+
+- `node is required for this check`: установить Node.js или добавить `node` в `PATH`.
+- `Mini App edge spaces differ from str.isspace()`: сообщение перечисляет лишние и
+  недостающие точки, а также версии Python и Unicode. Исправить `PYTHON_SPACES`; тест и
+  эталон под JavaScript не подгонять.
+- `cannot read the Mini App set`: смотреть stderr Node в сообщении. Скрипт не загрузился,
+  `stripEdgeSpaces` бросил исключение или перестал быть функцией верхнего уровня. Если
+  скрипту при загрузке нужен новый браузерный объект, дополнить заглушки `_NODE_HARNESS`.
+- `Mini App edge-space set is empty` или `stripped on one edge only`: проверить
+  `stripEdgeSpaces` и `isPythonSpace`. Второе сообщение выдаётся и при любом другом
+  неожиданном результате.
+- `subprocess.TimeoutExpired` (20 с): проверить, не зависает ли `miniapp.js` в
+  `stripEdgeSpaces`.
+
+На Python 3.12 (Dockerfile и CI) паритет и сам тест пока не проверены: локально проверка
+шла на Python 3.13.5 и Node 20.19.2. Расхождение на 3.12 следует разбирать как новую находку.
+
+Пределы: тест не проверяет, что формы вызывают `stripEdgeSpaces`, подаёт по одному символу
+с каждой стороны и не сравнивает `INVISIBLE_MARKS` с `_INVISIBLE_MARKS` из
+`wishenka/wishlists/name_contract.py`. Сообщения при таймауте и `stripped on one edge only`
+малопонятны, а второе может быть очень длинным:
+[WISHENKA-409](https://pypost.atlassian.net/browse/WISHENKA-409).
+
 ### Тесты экрана истории просмотров (WISHENKA-292)
 
 Архитектура, состояния и селекторы:
