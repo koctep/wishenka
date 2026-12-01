@@ -298,15 +298,15 @@ def is_ip_safe(
 
 @dataclass(frozen=True, slots=True)
 class DNSCacheEntry:
-    """Cached, SSRF-validated IP addresses for a hostname and port."""
+    """Cached, SSRF-validated IP addresses for a hostname."""
 
     ips: tuple[str, ...]
     expires_at: float
 
 
-def _normalize_dns_key(host: str, port: int) -> tuple[str, int]:
-    """Normalize a hostname/port pair for DNS cache and single-flight lookup."""
-    return (host.strip("[]").lower().rstrip("."), port)
+def _normalize_dns_key(host: str) -> str:
+    """Normalize a hostname for DNS cache and single-flight lookup."""
+    return host.strip("[]").lower().rstrip(".")
 
 
 class DNSCache:
@@ -319,35 +319,33 @@ class DNSCache:
     ) -> None:
         self.capacity = capacity
         self.ttl = ttl
-        self._entries: OrderedDict[tuple[str, int], DNSCacheEntry] = OrderedDict()
+        self._entries: OrderedDict[str, DNSCacheEntry] = OrderedDict()
 
-    def get(self, host: str, port: int) -> list[str] | None:
+    def get(self, host: str) -> list[str] | None:
         """Return a fresh copy of cached IPs if present and unexpired, else None."""
-        key = _normalize_dns_key(host, port)
+        key = _normalize_dns_key(host)
         entry = self._entries.get(key)
         if entry is None:
             return None
         if entry.expires_at <= time.monotonic():
             del self._entries[key]
             logger.debug(
-                "DNS cache entry expired for host '%s' on port %d",
-                key[0],
-                key[1],
+                "DNS cache entry expired for host '%s'",
+                key,
                 extra={
                     "event": "dns_cache_expired",
-                    "host": key[0],
-                    "port": key[1],
+                    "host": key,
                 },
             )
             return None
         self._entries.move_to_end(key)
         return list(entry.ips)
 
-    def put(self, host: str, port: int, ips: Sequence[str]) -> None:
+    def put(self, host: str, ips: Sequence[str]) -> None:
         """Store a non-empty validated IP list, evicting LRU entries beyond capacity."""
         if not ips or self.capacity <= 0 or self.ttl <= 0:
             return
-        key = _normalize_dns_key(host, port)
+        key = _normalize_dns_key(host)
         self._entries[key] = DNSCacheEntry(
             ips=tuple(ips),
             expires_at=time.monotonic() + self.ttl,
@@ -356,13 +354,11 @@ class DNSCache:
         while len(self._entries) > self.capacity:
             evicted_key, _ = self._entries.popitem(last=False)
             logger.debug(
-                "DNS cache LRU entry evicted for host '%s' on port %d",
-                evicted_key[0],
-                evicted_key[1],
+                "DNS cache LRU entry evicted for host '%s'",
+                evicted_key,
                 extra={
                     "event": "dns_cache_evicted",
-                    "evicted_host": evicted_key[0],
-                    "evicted_port": evicted_key[1],
+                    "evicted_host": evicted_key,
                     "capacity": self.capacity,
                 },
             )
@@ -383,7 +379,7 @@ class _Flight:
     waiters: int = 0
 
 
-_FlightKey = tuple[tuple[str, int], tuple[IPNetwork, ...]]
+_FlightKey = tuple[str, tuple[IPNetwork, ...]]
 
 _dns_cache = DNSCache()
 _in_flight_resolutions: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_FlightKey, _Flight]] = (
@@ -527,7 +523,7 @@ async def _run_shared_resolution(
     try:
         resolved_ips = await _resolve_and_validate_uncached(host, clean_host, port, active_networks)
         if resolved_ips:
-            _dns_cache.put(clean_host, port, resolved_ips)
+            _dns_cache.put(clean_host, resolved_ips)
         return resolved_ips
     finally:
         # Same step as the cache write: no caller can see neither and start another lookup.
@@ -616,7 +612,7 @@ async def resolve_and_validate_host(
         )
         return [str(ip_obj)]
 
-    cached_ips = _dns_cache.get(clean_host, port)
+    cached_ips = _dns_cache.get(clean_host)
     if cached_ips is not None:
         for ip_str in cached_ips:
             if not _is_ip_safe_for_networks(ip_str, active_networks):
@@ -653,7 +649,7 @@ async def resolve_and_validate_host(
         )
         return cached_ips
 
-    key = (_normalize_dns_key(clean_host, port), active_networks)
+    key = (_normalize_dns_key(clean_host), active_networks)
     flights = _in_flight_resolutions.setdefault(asyncio.get_running_loop(), {})
     flight = flights.get(key)
     # A finished task may still be registered until its done-callback runs.

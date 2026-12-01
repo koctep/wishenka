@@ -9,21 +9,28 @@ Verifies that ``resolve_and_validate_host``:
 6. Keeps a shared check alive while anyone still waits for it, stops it after the last
    waiter is cancelled and hands every waiter its outcome (WISHENKA-279).
 7. Stores nothing when the cache is disabled by zero capacity or TTL.
+8. Shares one check of a hostname between all ports without weakening SSRF protection
+   (WISHENKA-280).
 """
 
 import asyncio
 import gc
+import ipaddress
 import logging
 import socket
-from collections.abc import AsyncIterator, Callable
+import ssl
+from collections.abc import AsyncIterator, Callable, Iterable
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import httpcore
+import httpx
 import pytest
 
 from wishenka.bot import capture
 from wishenka.items import ssrf
-from wishenka.items.exceptions import SSRFBlockedError
+from wishenka.items.exceptions import InvalidUrlSchemeError, SSRFBlockedError
+from wishenka.items.fetcher import UrlMetadataService, validate_url
 from wishenka.items.ssrf import resolve_and_validate_host
 
 pytestmark = pytest.mark.timeout(30)
@@ -148,7 +155,7 @@ class TestDNSCacheBehavior:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Concurrent cold-cache misses for the same host/port must share one getaddrinfo call."""
+        """Concurrent cold-cache misses for the same host must share one getaddrinfo call."""
 
         async def slow_getaddrinfo(
             host: str, port: Any, *args: Any, **kwargs: Any
@@ -290,12 +297,20 @@ class _SharedCheck:
             for record in self._caplog.records
         )
 
-    def spawn(self, *, private: bool = False) -> asyncio.Task[list[str]]:
+    def spawn(
+        self,
+        *,
+        private: bool = False,
+        port: int = 443,
+        forbidden_networks: tuple[ssrf.IPNetwork, ...] | None = None,
+    ) -> asyncio.Task[list[str]]:
         async def check() -> list[str]:
             if private:
                 # Task-local: marks only this caller as a private link preview.
                 capture._preview_active.set(True)
-            return await resolve_and_validate_host(_SHARED_HOST, 443)
+            return await resolve_and_validate_host(
+                _SHARED_HOST, port, forbidden_networks=forbidden_networks
+            )
 
         task = asyncio.create_task(check())
         self.tasks.append(task)
@@ -316,10 +331,10 @@ class _SharedCheck:
         await _wait_until(lambda: self._coalesced() == follower_count)
         return leader, followers
 
-    async def join(self) -> asyncio.Task[list[str]]:
+    async def join(self, *, port: int = 443) -> asyncio.Task[list[str]]:
         """Start one more check and wait until it joins (or wrongly starts a lookup)."""
         coalesced, calls = self._coalesced(), self.dns.calls
-        task = self.spawn()
+        task = self.spawn(port=port)
         await _wait_until(lambda: self._coalesced() > coalesced or self.dns.calls > calls)
         return task
 
@@ -417,7 +432,7 @@ class TestSharedCheckLeaderCancellation:
         expected = f"{error_type.__name__}: resolver exploded"
         assert [_state(task) for task in followers] == [expected] * 3
         assert shared_check.dns.calls == 1
-        assert ssrf._dns_cache.get(_SHARED_HOST, 443) is None
+        assert ssrf._dns_cache.get(_SHARED_HOST) is None
         shared_check.assert_nothing_left()
 
         shared_check.dns.answer()
@@ -440,7 +455,7 @@ class TestSharedCheckLeaderCancellation:
             with pytest.raises(SSRFBlockedError):
                 task.result()
         assert shared_check.dns.calls == 1
-        assert ssrf._dns_cache.get(_SHARED_HOST, 443) is None
+        assert ssrf._dns_cache.get(_SHARED_HOST) is None
         shared_check.assert_nothing_left()
 
     async def test_followers_get_empty_list_on_dns_error_when_leader_cancelled(
@@ -455,7 +470,7 @@ class TestSharedCheckLeaderCancellation:
 
         assert [_state(task) for task in followers] == ["ok: []"] * 3
         assert shared_check.dns.calls == 1
-        assert ssrf._dns_cache.get(_SHARED_HOST, 443) is None
+        assert ssrf._dns_cache.get(_SHARED_HOST) is None
         shared_check.assert_nothing_left()
 
     async def test_new_call_after_leader_cancelled_joins_same_check(
@@ -486,7 +501,7 @@ class TestSharedCheckLeaderCancellation:
 
         assert _state(followers[2]) == f"ok: {[_SAFE_IP]}"
         assert shared_check.dns.calls == 1
-        assert ssrf._dns_cache.get(_SHARED_HOST, 443) == [_SAFE_IP]
+        assert ssrf._dns_cache.get(_SHARED_HOST) == [_SAFE_IP]
         shared_check.assert_nothing_left()
 
     @pytest.mark.parametrize("leader_first", [True, False], ids=["leader-first", "leader-last"])
@@ -503,7 +518,7 @@ class TestSharedCheckLeaderCancellation:
         assert shared_check.dns.cancellations == 1
         assert shared_check.dns.stopped == 1
         assert shared_check.dns.calls == 1
-        assert ssrf._dns_cache.get(_SHARED_HOST, 443) is None
+        assert ssrf._dns_cache.get(_SHARED_HOST) is None
         shared_check.assert_nothing_left()
 
         shared_check.dns.answer()
@@ -526,7 +541,7 @@ class TestSharedCheckLeaderCancellation:
 
         assert _state(late) == f"ok: {[_SAFE_IP]}"
         assert shared_check.dns.calls == 1
-        assert ssrf._dns_cache.get(_SHARED_HOST, 443) == [_SAFE_IP]
+        assert ssrf._dns_cache.get(_SHARED_HOST) == [_SAFE_IP]
         shared_check.assert_nothing_left()
 
 
@@ -551,7 +566,7 @@ class TestSharedCheckOutcomes:
             with pytest.raises(SSRFBlockedError):
                 task.result()
         assert shared_check.dns.calls == 1
-        assert ssrf._dns_cache.get(_SHARED_HOST, 443) is None
+        assert ssrf._dns_cache.get(_SHARED_HOST) is None
         shared_check.assert_nothing_left()
         await self._assert_retry_succeeds(shared_check)
 
@@ -566,7 +581,7 @@ class TestSharedCheckOutcomes:
 
         assert [_state(task) for task in [leader, *followers]] == ["ok: []"] * 4
         assert shared_check.dns.calls == 1
-        assert ssrf._dns_cache.get(_SHARED_HOST, 443) is None
+        assert ssrf._dns_cache.get(_SHARED_HOST) is None
         shared_check.assert_nothing_left()
         await self._assert_retry_succeeds(shared_check)
 
@@ -583,7 +598,7 @@ class TestSharedCheckOutcomes:
         expected = f"{error_type.__name__}: resolver exploded"
         assert [_state(task) for task in [leader, *followers]] == [expected] * 4
         assert shared_check.dns.calls == 1
-        assert ssrf._dns_cache.get(_SHARED_HOST, 443) is None
+        assert ssrf._dns_cache.get(_SHARED_HOST) is None
         shared_check.assert_nothing_left()
         await self._assert_retry_succeeds(shared_check)
 
@@ -600,7 +615,7 @@ class TestSharedCheckOutcomes:
 
         assert [_state(task) for task in survivors] == [f"ok: {[_SAFE_IP]}"] * 3
         assert shared_check.dns.calls == 1
-        assert ssrf._dns_cache.get(_SHARED_HOST, 443) == [_SAFE_IP]
+        assert ssrf._dns_cache.get(_SHARED_HOST) == [_SAFE_IP]
         shared_check.assert_nothing_left()
 
     async def test_cancelled_shared_check_cancels_all_callers(
@@ -614,7 +629,7 @@ class TestSharedCheckOutcomes:
 
         assert [_state(task) for task in [leader, *followers]] == ["cancelled"] * 4
         assert shared_check.dns.calls == 1
-        assert ssrf._dns_cache.get(_SHARED_HOST, 443) is None
+        assert ssrf._dns_cache.get(_SHARED_HOST) is None
         shared_check.assert_nothing_left()
         await self._assert_retry_succeeds(shared_check)
 
@@ -633,7 +648,7 @@ class TestSharedCheckWithoutWaiters:
         # No extra waiting between the cancelled calls finishing and these checks.
         assert shared_check.dns.cancellations == 1
         assert shared_check.dns.stopped == 1
-        assert ssrf._dns_cache.get(_SHARED_HOST, 443) is None
+        assert ssrf._dns_cache.get(_SHARED_HOST) is None
         shared_check.assert_nothing_left()
 
         shared_check.dns.answer()
@@ -760,17 +775,627 @@ class TestDisabledDNSCache:
         caplog.set_level(logging.DEBUG, logger="wishenka.items")
         cache = ssrf.DNSCache(capacity=0)
 
-        cache.put(_SHARED_HOST, 443, [_SAFE_IP])
+        cache.put(_SHARED_HOST, [_SAFE_IP])
 
         assert len(cache) == 0
-        assert cache.get(_SHARED_HOST, 443) is None
+        assert cache.get(_SHARED_HOST) is None
         assert "dns_cache_evicted" not in [getattr(r, "event", None) for r in caplog.records]
 
     def test_zero_ttl_never_stores_entries(self) -> None:
         """AC-17: the size is checked before ``get``, which would drop an expired entry."""
         cache = ssrf.DNSCache(ttl=0.0)
 
-        cache.put(_SHARED_HOST, 443, [_SAFE_IP])
+        cache.put(_SHARED_HOST, [_SAFE_IP])
 
         assert len(cache) == 0
-        assert cache.get(_SHARED_HOST, 443) is None
+        assert cache.get(_SHARED_HOST) is None
+
+
+_SHOP_HOST = "shop.example.com"
+# Forbids the address every fake DNS answer of these tests returns.
+_STRICT_NETWORKS = (ipaddress.ip_network("93.184.216.0/24"),)
+
+
+def _mock_dns(monkeypatch: pytest.MonkeyPatch, *answers: Any) -> AsyncMock:
+    """Replace ``getaddrinfo``: always ``_SAFE_IP``, or ``answers`` one by one."""
+    mock = AsyncMock(return_value=_make_addrinfo(_SAFE_IP, 443))
+    if answers:
+        mock.side_effect = list(answers)
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", mock)
+    return mock
+
+
+def _records(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if getattr(r, "event", None) == event]
+
+
+def _ports(caplog: pytest.LogCaptureFixture, event: str) -> list[Any]:
+    return [r.__dict__.get("port") for r in _records(caplog, event)]
+
+
+async def _resolve(host: str, port: int, **kwargs: Any) -> list[str]:
+    return await asyncio.wait_for(resolve_and_validate_host(host, port, **kwargs), _WAIT_SECONDS)
+
+
+class _MemoryStream(httpcore.AsyncNetworkStream):
+    """In-memory stream serving one prepared HTTP response."""
+
+    def __init__(self, response: bytes) -> None:
+        self._unread = response
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        chunk, self._unread = self._unread[:max_bytes], self._unread[max_bytes:]
+        return chunk
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+    async def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        return self
+
+    def get_extra_info(self, info: str) -> Any:
+        return None
+
+
+class _RedirectBackend(httpcore.AsyncNetworkBackend):
+    """Record connect targets: the first connection redirects to ``location``, then 200."""
+
+    def __init__(self, location: str = "") -> None:
+        self._location = location
+        self.connect_calls: list[tuple[str, int]] = []
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        self.connect_calls.append((host, port))
+        if len(self.connect_calls) == 1:
+            head = f"HTTP/1.1 301 Moved Permanently\r\nLocation: {self._location}\r\n"
+            body = b""
+        else:
+            head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+            body = b"<html>ok</html>"
+        head += f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        return _MemoryStream(head.encode("ascii") + body)
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise AssertionError("connect_unix_socket must never be called")
+
+    async def sleep(self, seconds: float) -> None:
+        await asyncio.sleep(0)
+
+
+def _install_backend(monkeypatch: pytest.MonkeyPatch, location: str = "") -> _RedirectBackend:
+    backend = _RedirectBackend(location)
+    monkeypatch.setattr(httpcore, "AnyIOBackend", lambda: backend)
+    return backend
+
+
+class TestDNSCacheSharedAcrossPorts:
+    """WISHENKA-280: a validated result of a hostname serves every port."""
+
+    async def test_second_port_reuses_result(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """AC-1, AC-6: ports 80 then 443 give one lookup, one entry and independent lists."""
+        dns = _mock_dns(monkeypatch)
+
+        first = await _resolve(_SHOP_HOST, 80)
+        assert first == [_SAFE_IP]
+        first.append("1.2.3.4")
+        second = await _resolve(_SHOP_HOST, 443)
+        assert second == [_SAFE_IP]
+        second.append("5.6.7.8")
+
+        assert await _resolve(_SHOP_HOST, 80) == [_SAFE_IP]
+        assert dns.await_count == 1
+        assert len(ssrf._dns_cache) == 1
+
+    async def test_one_entry_for_any_number_of_ports(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """AC-6: four ports of one hostname take one entry."""
+        dns = _mock_dns(monkeypatch)
+
+        for port in (80, 443, 8080, 8443):
+            assert await _resolve(_SHOP_HOST, port) == [_SAFE_IP]
+
+        assert dns.await_count == 1
+        assert len(ssrf._dns_cache) == 1
+
+    async def test_use_from_any_port_refreshes_lru_order(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC-6: a hit from another port keeps the oldest name in the 512-name cache."""
+        dns = _mock_dns(monkeypatch)
+        for idx in range(512):
+            await _resolve(f"lru-{idx}.example.com", 80)
+        assert dns.await_count == 512
+
+        await _resolve("lru-0.example.com", 443)
+        assert dns.await_count == 512
+        await _resolve("lru-512.example.com", 80)
+        assert dns.await_count == 513
+        assert len(ssrf._dns_cache) == 512
+        await _resolve("lru-0.example.com", 8080)
+        assert dns.await_count == 513
+        await _resolve("lru-1.example.com", 80)
+        assert dns.await_count == 514
+
+    async def test_non_default_ports_and_spellings_share_result(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC-3: case, trailing dots and brackets are one name on ports 8080 and 8443."""
+        dns = _mock_dns(monkeypatch)
+
+        assert await _resolve(_SHOP_HOST, 8080) == [_SAFE_IP]
+        for spelling in ("SHOP.Example.COM", "shop.example.com..", "[shop.example.com]"):
+            assert await _resolve(spelling, 8443) == [_SAFE_IP]
+
+        assert dns.await_count == 1
+        assert len(ssrf._dns_cache) == 1
+
+    @pytest.mark.parametrize(
+        ("url", "location", "ports", "names"),
+        [
+            (f"http://{_SHOP_HOST}/", f"https://{_SHOP_HOST}/", (80, 443), [_SHOP_HOST]),
+            (
+                "http://пример.рф/",
+                "https://xn--e1afmkfd.xn--p1ai/",
+                (80, 443),
+                ["пример.рф", "xn--e1afmkfd.xn--p1ai"],
+            ),
+            (
+                "http://xn--e1afmkfd.xn--p1ai/",
+                "https://xn--e1afmkfd.xn--p1ai/",
+                (80, 443),
+                ["пример.рф", "xn--e1afmkfd.xn--p1ai"],
+            ),
+            (
+                f"http://{_SHOP_HOST}:8080/",
+                f"https://{_SHOP_HOST}:8443/",
+                (8080, 8443),
+                [_SHOP_HOST],
+            ),
+        ],
+        ids=["ascii", "idn-unicode", "idn-punycode", "non-default-ports"],
+    )
+    async def test_redirect_path_resolves_once_per_spelling(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        url: str,
+        location: str,
+        ports: tuple[int, int],
+        names: list[str],
+    ) -> None:
+        """AC-2, AC-3, AC-10: precheck, redirect check and connect reuse the lookup."""
+        dns = _mock_dns(monkeypatch)
+        backend = _install_backend(monkeypatch, location)
+
+        html, _ = await asyncio.wait_for(UrlMetadataService()._fetch_html(url), _WAIT_SECONDS)
+
+        assert html == "<html>ok</html>"
+        assert backend.connect_calls == [(_SAFE_IP, port) for port in ports]
+        assert [call.args[0] for call in dns.await_args_list] == names
+        assert [call.args[1] for call in dns.await_args_list] == [ports[0]] * len(names)
+
+    async def test_ttl_counts_from_result_not_from_use_on_other_port(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC-5: a hit from port 443 does not extend the entry stored for port 80."""
+        dns = _mock_dns(monkeypatch)
+        clock = {"now": 1000.0}
+
+        with patch("time.monotonic", side_effect=lambda: clock["now"]):
+            await resolve_and_validate_host(_SHOP_HOST, 80)
+            clock["now"] += 30.0
+            await resolve_and_validate_host(_SHOP_HOST, 443)
+            assert dns.await_count == 1
+            clock["now"] += 31.0
+            await resolve_and_validate_host(_SHOP_HOST, 443)
+            await resolve_and_validate_host(_SHOP_HOST, 80)
+            assert dns.await_count == 2
+
+    async def test_cached_result_is_revalidated_for_stricter_caller_on_other_port(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """AC-7: the block comes from the cache, without a lookup, and keeps the entry."""
+        caplog.set_level(logging.DEBUG, logger="wishenka.items")
+        dns = _mock_dns(monkeypatch)
+        await _resolve(_SHOP_HOST, 80)
+
+        with pytest.raises(SSRFBlockedError):
+            await _resolve(_SHOP_HOST, 443, forbidden_networks=_STRICT_NETWORKS)
+
+        blocked = _records(caplog, "ssrf_blocked")
+        assert [r.__dict__.get("cache_revalidation") for r in blocked] == [True]
+        assert dns.await_count == 1
+        assert len(ssrf._dns_cache) == 1
+        assert await _resolve(_SHOP_HOST, 443) == [_SAFE_IP]
+        assert dns.await_count == 1
+
+
+class TestSharedCheckAcrossPorts:
+    """WISHENKA-280: callers on ports 80 and 443 share one running check."""
+
+    async def _start(
+        self, shared_check: _SharedCheck
+    ) -> tuple[asyncio.Task[list[str]], asyncio.Task[list[str]]]:
+        """Start the initiator on port 80 and a follower on port 443 before DNS answers."""
+        shared_check.snapshot()
+        leader = shared_check.spawn(port=80)
+        await _wait_until(lambda: shared_check.dns.calls == 1)
+        follower = await shared_check.join(port=443)
+        assert shared_check.dns.calls == 1, "port 443 must join the check started for port 80"
+        return leader, follower
+
+    async def test_concurrent_ports_share_one_lookup(self, shared_check: _SharedCheck) -> None:
+        """AC-4: one lookup, one entry and a separate list for each caller."""
+        leader, follower = await self._start(shared_check)
+
+        shared_check.dns.answer()
+        await _finish(leader, follower)
+
+        assert leader.result() == follower.result() == [_SAFE_IP]
+        assert leader.result() is not follower.result()
+        assert shared_check.dns.calls == 1
+        assert len(ssrf._dns_cache) == 1
+        shared_check.assert_nothing_left()
+
+    @pytest.mark.parametrize(
+        ("answer", "outcome"),
+        [
+            ("127.0.0.1", "SSRFBlockedError"),
+            (socket.gaierror("temporary failure in name resolution"), "ok: []"),
+            (RuntimeError("resolver exploded"), "RuntimeError: resolver exploded"),
+        ],
+        ids=["ssrf-block", "dns-error", "unexpected-error"],
+    )
+    async def test_both_ports_get_failure_of_shared_check(
+        self, shared_check: _SharedCheck, answer: str | BaseException, outcome: str
+    ) -> None:
+        """AC-12, AC-13: one outcome for both, nothing cached, another port resolves again."""
+        leader, follower = await self._start(shared_check)
+
+        shared_check.dns.answer(answer)
+        await _finish(leader, follower)
+
+        assert _state(leader).startswith(outcome)
+        assert _state(follower) == _state(leader)
+        assert shared_check.dns.calls == 1
+        assert len(ssrf._dns_cache) == 0
+        shared_check.assert_nothing_left()
+        shared_check.dns.answer()
+        assert await _resolve(_SHARED_HOST, 8443) == [_SAFE_IP]
+        assert shared_check.dns.calls == 2
+
+    @pytest.mark.parametrize("cancel_leader", [True, False], ids=["initiator", "follower"])
+    async def test_cancelling_one_port_does_not_affect_the_other(
+        self, shared_check: _SharedCheck, cancel_leader: bool
+    ) -> None:
+        """AC-14, AC-15: the remaining caller gets the result of the only lookup."""
+        leader, follower = await self._start(shared_check)
+        cancelled, survivor = (leader, follower) if cancel_leader else (follower, leader)
+        await shared_check.cancel([cancelled], [survivor])
+
+        shared_check.dns.answer()
+        await _finish(survivor)
+
+        assert _state(survivor) == f"ok: {[_SAFE_IP]}"
+        assert shared_check.dns.calls == 1
+        assert len(ssrf._dns_cache) == 1
+        assert await _resolve(_SHARED_HOST, 8443) == [_SAFE_IP]
+        assert shared_check.dns.calls == 1
+        shared_check.assert_nothing_left()
+
+    async def test_cancelling_both_ports_stops_check(self, shared_check: _SharedCheck) -> None:
+        """AC-16: nothing is cached and a new call never joins the stopping check."""
+        leader, follower = await self._start(shared_check)
+        leader.cancel()
+        follower.cancel()
+        # Spawned before the cancelled calls or the old check had a chance to finish.
+        new = shared_check.spawn(port=8443)
+        await _wait_until(lambda: shared_check.dns.calls == 2 or new.done())
+        await _finish(leader, follower)
+
+        assert [_state(leader), _state(follower)] == ["cancelled"] * 2
+        assert shared_check.dns.stopped == 1
+        assert _state(new) == "pending"
+        assert len(ssrf._dns_cache) == 0
+
+        shared_check.dns.answer()
+        await _finish(new)
+        assert _state(new) == f"ok: {[_SAFE_IP]}"
+        assert shared_check.dns.calls == 2
+        shared_check.assert_nothing_left()
+
+    @pytest.mark.parametrize("follower_port", [80, 443], ids=["same-port", "other-port"])
+    async def test_different_forbidden_sets_never_share_check(
+        self, shared_check: _SharedCheck, follower_port: int
+    ) -> None:
+        """Guard, AC-8: two forbidden sets give two lookups."""
+        shared_check.snapshot()
+        leader = shared_check.spawn(port=80)
+        await _wait_until(lambda: shared_check.dns.calls == 1)
+        coalesced = shared_check._coalesced()
+        other = shared_check.spawn(
+            port=follower_port,
+            forbidden_networks=(ipaddress.ip_network("8.8.8.0/24"),),
+        )
+        await _wait_until(
+            lambda: (
+                shared_check._coalesced() > coalesced or shared_check.dns.calls == 2 or other.done()
+            )
+        )
+
+        shared_check.dns.answer()
+        await _finish(leader, other)
+
+        assert shared_check.dns.calls == 2
+        assert leader.result() == other.result() == [_SAFE_IP]
+        shared_check.assert_nothing_left()
+
+
+class TestLogPortsAcrossPorts:
+    """AC-18: a port in a record is the port of the call that produced the record."""
+
+    async def test_shared_check_logs_initiator_and_follower_ports(
+        self, shared_check: _SharedCheck, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        shared_check.snapshot()
+        leader = shared_check.spawn(port=80)
+        await _wait_until(lambda: shared_check.dns.calls == 1)
+        follower = await shared_check.join(port=443)
+        shared_check.dns.answer()
+        await _finish(leader, follower)
+
+        assert _ports(caplog, "dns_single_flight_coalesced") == [443]
+        assert _ports(caplog, "dns_cache_miss") == [80]
+        assert _ports(caplog, "dns_resolution_start") == [80]
+
+    async def test_cache_hit_logs_current_port(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="wishenka.items")
+        _mock_dns(monkeypatch)
+
+        await _resolve(_SHOP_HOST, 80)
+        await _resolve(_SHOP_HOST, 443)
+
+        assert _ports(caplog, "dns_cache_hit") == [443]
+        assert _ports(caplog, "dns_cache_miss") == [80]
+        assert _ports(caplog, "dns_resolution_start") == [80]
+
+    async def test_expiry_record_has_no_port(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="wishenka.items")
+        _mock_dns(monkeypatch)
+        clock = {"now": 1000.0}
+
+        with patch("time.monotonic", side_effect=lambda: clock["now"]):
+            await resolve_and_validate_host(_SHOP_HOST, 80)
+            clock["now"] += 61.0
+            await resolve_and_validate_host(_SHOP_HOST, 443)
+
+        expired = _records(caplog, "dns_cache_expired")
+        assert [r.getMessage() for r in expired] == [
+            f"DNS cache entry expired for host '{_SHOP_HOST}'"
+        ]
+        assert expired[0].__dict__.get("host") == _SHOP_HOST
+        assert not hasattr(expired[0], "port")
+
+    async def test_eviction_record_has_no_port(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="wishenka.items")
+        _mock_dns(monkeypatch)
+        monkeypatch.setattr(ssrf._dns_cache, "capacity", 1)
+
+        await _resolve(_SHOP_HOST, 80)
+        await _resolve("other.example.com", 443)
+
+        evicted = _records(caplog, "dns_cache_evicted")
+        assert [r.getMessage() for r in evicted] == [
+            f"DNS cache LRU entry evicted for host '{_SHOP_HOST}'"
+        ]
+        assert evicted[0].__dict__.get("evicted_host") == _SHOP_HOST
+        assert evicted[0].__dict__.get("capacity") == 1
+        assert not hasattr(evicted[0], "evicted_port")
+        assert not hasattr(evicted[0], "port")
+
+
+class TestPortSharingGuards:
+    """Guards that pass before WISHENKA-280 and must keep passing after it."""
+
+    @pytest.mark.parametrize("entrance", ["validate_url", "fetch_html", "transport"])
+    @pytest.mark.parametrize(
+        ("url", "error_type"),
+        [
+            (f"https://user:pass@{_SHOP_HOST}/", SSRFBlockedError),
+            (f"http://{_SHOP_HOST}/", InvalidUrlSchemeError),
+        ],
+        ids=["credentials", "scheme"],
+    )
+    async def test_url_checks_do_not_depend_on_cache(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        entrance: str,
+        url: str,
+        error_type: type[Exception],
+    ) -> None:
+        """AC-9: a remembered name does not let a forbidden URL through."""
+        dns = _mock_dns(monkeypatch)
+        backend = _install_backend(monkeypatch)
+        await _resolve(_SHOP_HOST, 443)
+        policy = ssrf.SSRFPolicy(allowed_schemes=frozenset({"https"}))
+        transport = ssrf.SSRFSafeTransport(policy=policy)
+        calls: dict[str, Callable[[], Any]] = {
+            "validate_url": lambda: validate_url(url, policy=policy),
+            "fetch_html": lambda: UrlMetadataService(policy=policy)._fetch_html(url),
+            "transport": lambda: transport.handle_async_request(httpx.Request("GET", url)),
+        }
+
+        try:
+            with pytest.raises(error_type) as caught:
+                await asyncio.wait_for(calls[entrance](), _WAIT_SECONDS)
+        finally:
+            await transport.aclose()
+
+        if error_type is SSRFBlockedError:
+            assert getattr(caught.value, "reason", None) == "credentials"
+        assert dns.await_count == 1
+        assert backend.connect_calls == []
+
+    async def test_redirect_target_with_credentials_is_not_connected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC-9: the redirect target is rejected although its name is remembered."""
+        dns = _mock_dns(monkeypatch)
+        backend = _install_backend(monkeypatch, f"https://user:pass@{_SHOP_HOST}/")
+        await _resolve(_SHOP_HOST, 80)
+
+        with pytest.raises(SSRFBlockedError) as caught:
+            await asyncio.wait_for(
+                UrlMetadataService()._fetch_html(f"http://{_SHOP_HOST}/"), _WAIT_SECONDS
+            )
+
+        assert caught.value.reason == "credentials"
+        assert backend.connect_calls == [(_SAFE_IP, 80)]
+        assert dns.await_count == 1
+
+    async def test_ip_literal_is_never_cached(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """AC-11: an IP literal is checked on every call, on every port."""
+        dns = _mock_dns(monkeypatch)
+
+        for port in (80, 443):
+            assert await _resolve(_SAFE_IP, port) == [_SAFE_IP]
+            with pytest.raises(SSRFBlockedError):
+                await _resolve(_SAFE_IP, port, forbidden_networks=_STRICT_NETWORKS)
+
+        assert dns.await_count == 0
+        assert len(ssrf._dns_cache) == 0
+
+    async def test_different_names_do_not_share_result(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC-3: a subdomain is another name."""
+        dns = _mock_dns(
+            monkeypatch,
+            _make_addrinfo(_SAFE_IP, 80),
+            _make_addrinfo("93.184.216.35", 443),
+        )
+
+        assert await _resolve("example.com", 80) == [_SAFE_IP]
+        assert await _resolve("www.example.com", 443) == ["93.184.216.35"]
+        assert dns.await_count == 2
+        assert len(ssrf._dns_cache) == 2
+
+    async def test_empty_answer_is_not_remembered(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """AC-12: after an empty answer another port resolves again."""
+        dns = _mock_dns(monkeypatch, [], _make_addrinfo(_SAFE_IP, 443))
+
+        assert await _resolve(_SHOP_HOST, 80) == []
+        assert len(ssrf._dns_cache) == 0
+        assert await _resolve(_SHOP_HOST, 443) == [_SAFE_IP]
+        assert dns.await_count == 2
+
+    async def test_pinned_cache_miss_keeps_connection_port(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """AC-19: ``ssrf_pinned_cache_miss`` carries the port of the connection."""
+        caplog.set_level(logging.DEBUG, logger="wishenka.items")
+        _mock_dns(monkeypatch)
+        backend = ssrf.SSRFSafeNetworkBackend(_RedirectBackend())
+
+        await asyncio.wait_for(backend.connect_tcp(_SHOP_HOST, 8443), _WAIT_SECONDS)
+
+        assert _ports(caplog, "ssrf_pinned_cache_miss") == [8443]
+
+    @pytest.mark.parametrize(
+        ("host", "answer", "event"),
+        [
+            (_SHOP_HOST, _SAFE_IP, "dns_resolution_success"),
+            (_SAFE_IP, _SAFE_IP, "dns_resolution_success"),
+            (_SHOP_HOST, socket.gaierror("no such name"), "dns_resolution_failed"),
+            (_SHOP_HOST, "127.0.0.1", "ssrf_blocked"),
+            ("127.0.0.1", _SAFE_IP, "ssrf_blocked"),
+        ],
+        ids=["resolved", "safe-literal", "dns-error", "blocked-answer", "blocked-literal"],
+    )
+    async def test_resolution_events_have_no_port(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        host: str,
+        answer: str | OSError,
+        event: str,
+    ) -> None:
+        """AC-19: resolution events never get a port field."""
+        caplog.set_level(logging.DEBUG, logger="wishenka.items")
+        _mock_dns(
+            monkeypatch,
+            answer if isinstance(answer, OSError) else _make_addrinfo(answer, 443),
+        )
+
+        if event == "ssrf_blocked":
+            with pytest.raises(SSRFBlockedError):
+                await _resolve(host, 443)
+        else:
+            await _resolve(host, 443)
+
+        records = _records(caplog, event)
+        assert len(records) == 1
+        assert not hasattr(records[0], "port")
+
+    @pytest.mark.parametrize(
+        "url",
+        [f"https://user:pass@{_SHOP_HOST}:8443/", f"ftp://{_SHOP_HOST}:8443/"],
+        ids=["credentials", "scheme"],
+    )
+    async def test_url_block_events_have_no_port(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, url: str
+    ) -> None:
+        """AC-19: ``ssrf_blocked`` for credentials or scheme has no port field."""
+        caplog.set_level(logging.DEBUG, logger="wishenka.items")
+        dns = _mock_dns(monkeypatch)
+
+        with pytest.raises((SSRFBlockedError, InvalidUrlSchemeError)):
+            await asyncio.wait_for(validate_url(url), _WAIT_SECONDS)
+
+        blocked = _records(caplog, "ssrf_blocked")
+        assert len(blocked) == 1
+        assert not hasattr(blocked[0], "port")
+        assert dns.await_count == 0
+
+
+class TestCacheBlockLogAcrossPorts:
+    """AC-19: the block of a result cached for another port has no port field."""
+
+    async def test_cache_block_event_has_no_port(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="wishenka.items")
+        _mock_dns(monkeypatch)
+        await _resolve(_SHOP_HOST, 80)
+
+        with pytest.raises(SSRFBlockedError):
+            await _resolve(_SHOP_HOST, 443, forbidden_networks=_STRICT_NETWORKS)
+
+        blocked = _records(caplog, "ssrf_blocked")
+        assert len(blocked) == 1
+        assert blocked[0].__dict__.get("cache_revalidation") is True
+        assert not hasattr(blocked[0], "port")

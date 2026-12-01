@@ -89,8 +89,8 @@ The `wishenka.items` package and its integration with `wishenka.wishlists` imple
    - Multi-layered defense-in-depth driven by an immutable [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L49-L77) resolved from [`Settings`](file:///home/src/wishenka/config.py#L68-L205) (`WISHENKA_SSRF_*` environment variables / `.env`), preventing outbound calls to internal infrastructure, local loops, cloud metadata services, and unroutable addresses:
      - Scheme allowlist: defaults to `http` and `https`, configurable via `ssrf_allowed_schemes` (`WISHENKA_SSRF_ALLOWED_SCHEMES`) within `SUPPORTED_SSRF_SCHEMES = {"http", "https"}`; `file://`, `gopher://`, `ftp://`, etc. fail fast on startup or are rejected before network I/O.
      - IP boundary enforcement: unconditionally blocks IPv4/IPv6 private ranges (RFC 1918), loopbacks (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), cloud metadata endpoints (`169.254.169.254`), CGNAT (`100.64.0.0/10`), multicast, broadcast, reserved/unspecified addresses, and IPv6-mapped IPv4 representations (`::ffff:127.0.0.1`), plus configurable CIDR blocks via `ssrf_forbidden_cidrs` (`WISHENKA_SSRF_FORBIDDEN_CIDRS`, 20 default CIDRs).
-     - Non-blocking asynchronous DNS resolution via `asyncio.get_running_loop().getaddrinfo` with validation across all returned IP addresses, backed by a bounded in-memory TTL/LRU DNS cache ([`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L312-L375), default 60s TTL / 512 entries) that re-validates cached IPs against the caller's active `forbidden_networks` on every hit, and per-event-loop single-flight coalescing keyed by normalized `(host, port)` and active CIDR networks (`WISHENKA-94`, `WISHENKA-93`).
-     - Custom transport [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L916-L1091) and [`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L702-L845) that inspect every outbound request and every intermediate redirect hop under the active `SSRFPolicy` (`_active_policy_var`), pin validated IPs in a task-scoped `ContextVar` (`_pinned_ips_var`), redact URL userinfo credentials before logging ([`redact_url_credentials`](file:///home/src/wishenka/items/ssrf.py#L112-L120)), and connect directly to the pinned IP without re-querying DNS (eliminating DNS rebinding TOCTOU).
+     - Non-blocking asynchronous DNS resolution via `asyncio.get_running_loop().getaddrinfo` with validation across all returned IP addresses, backed by a bounded in-memory TTL/LRU DNS cache ([`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L312-L371), default 60s TTL / 512 hostnames, shared by all ports) that re-validates cached IPs against the caller's active `forbidden_networks` on every hit, and per-event-loop single-flight coalescing keyed by normalized hostname and active CIDR networks (`WISHENKA-94`, `WISHENKA-93`, `WISHENKA-280`).
+     - Custom transport [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L912-L1087) and [`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L698-L841) that inspect every outbound request and every intermediate redirect hop under the active `SSRFPolicy` (`_active_policy_var`), pin validated IPs in a task-scoped `ContextVar` (`_pinned_ips_var`), redact URL userinfo credentials before logging ([`redact_url_credentials`](file:///home/src/wishenka/items/ssrf.py#L112-L120)), and connect directly to the pinned IP without re-querying DNS (eliminating DNS rebinding TOCTOU).
 4. **DoS & Payload Size Limiting (Configurable, 2 MB Default Ceiling)**:
    - Enforces a configurable response size ceiling (`ssrf_max_response_bytes` / `WISHENKA_SSRF_MAX_RESPONSE_BYTES`, defaulting to 2 MB / `2,097,152` bytes, or per-service `max_bytes` override) on all upstream responses:
      - Fast-fail early rejection on `Content-Length > self.max_bytes` before downloading response bytes.
@@ -215,7 +215,7 @@ Provides policy resolution from application settings, credential redaction, non-
   - [`MAX_RESPONSE_BYTES`](file:///home/src/wishenka/items/ssrf.py#L39) `= DEFAULT_SSRF_MAX_RESPONSE_BYTES` (`2 * 1024 * 1024` / 2 MB).
   - [`ALLOWED_SCHEMES`](file:///home/src/wishenka/items/ssrf.py#L40) `= frozenset(DEFAULT_SSRF_ALLOWED_SCHEMES)` (`frozenset({"http", "https"})`).
   - `DEFAULT_DNS_CACHE_TTL_SECONDS = 60.0` (60 seconds).
-  - `DEFAULT_DNS_CACHE_CAPACITY = 512` (512 normalized `(host, port)` entries).
+  - `DEFAULT_DNS_CACHE_CAPACITY = 512` (512 normalized hostnames).
   - [`FORBIDDEN_NETWORKS`](file:///home/src/wishenka/items/ssrf.py#L44-L46): tuple of 20 default `ipaddress` CIDR networks parsed from `DEFAULT_SSRF_FORBIDDEN_CIDRS` covering private RFC 1918, CGNAT (`100.64.0.0/10`), loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), cloud metadata (`169.254.169.254`), multicast (`224.0.0.0/4`, `ff00::/8`), broadcast (`255.255.255.255/32`), and IPv6 ULA (`fc00::/7`).
 - **[`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L49-L77), [`get_default_ssrf_policy()`](file:///home/src/wishenka/items/ssrf.py#L196-L211), [`resolve_ssrf_policy()`](file:///home/src/wishenka/items/ssrf.py#L227-L242), and [`_active_policy_var`](file:///home/src/wishenka/items/ssrf.py#L81-L84)**:
   - `SSRFPolicy` is an immutable (`frozen=True, slots=True`) dataclass holding `max_response_bytes`, `allowed_schemes: frozenset[str]`, and `forbidden_networks: tuple[IPNetwork, ...]`. `__post_init__` enforces `max_response_bytes >= 1`, non-empty `allowed_schemes`, and `allowed_schemes.issubset(SUPPORTED_SSRF_SCHEMES)`.
@@ -230,18 +230,19 @@ Provides policy resolution from application settings, credential redaction, non-
 - [`is_ip_safe(ip, *, forbidden_networks=None)`](file:///home/src/wishenka/items/ssrf.py#L284-L296):
   - Accepts `str`, `ipaddress.IPv4Address`, or `ipaddress.IPv6Address` and resolves `active_networks` from explicit `forbidden_networks` if given, otherwise from `resolve_ssrf_policy().forbidden_networks` (`_active_policy_var` or `get_default_ssrf_policy()`).
   - Checks membership in `active_networks`, recursively unwraps IPv6-mapped IPv4 addresses (e.g. `::ffff:93.184.216.34` or `::ffff:127.0.0.1`) passing the same `active_networks`, and **unconditionally** enforces baseline `ipaddress` safety checks (`not ip.is_global`, `ip.is_private`, `ip.is_loopback`, `ip.is_link_local`, `ip.is_multicast`, `ip.is_reserved`, `ip.is_unspecified`) regardless of `ssrf_forbidden_cidrs` (so even an empty `ssrf_forbidden_cidrs=()` / `'[]'` never permits internal, loopback, CGNAT, or metadata addresses).
-- [`DNSCacheEntry`](file:///home/src/wishenka/items/ssrf.py#L299-L304), [`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L312-L375), and [`clear_dns_cache()`](file:///home/src/wishenka/items/ssrf.py#L394-L396) (`WISHENKA-94`):
+- [`DNSCacheEntry`](file:///home/src/wishenka/items/ssrf.py#L299-L304), [`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L312-L371), and [`clear_dns_cache()`](file:///home/src/wishenka/items/ssrf.py#L390-L392) (`WISHENKA-94`, `WISHENKA-280`):
   - `DNSCacheEntry(ips: tuple[str, ...], expires_at: float)` is an immutable (`frozen=True, slots=True`) dataclass storing SSRF-validated IP strings and a `time.monotonic()` expiration timestamp.
-  - `DNSCache(capacity=DEFAULT_DNS_CACHE_CAPACITY, ttl=DEFAULT_DNS_CACHE_TTL_SECONDS)` is a bounded in-memory TTL and LRU cache backed by `OrderedDict[tuple[str, int], DNSCacheEntry]`.
-  - Keys are normalized via `_normalize_dns_key(host, port)` to `(host.strip("[]").lower().rstrip("."), port)`.
-  - `get(host, port)` checks whether an entry exists and `expires_at > time.monotonic()`. Expired entries are lazily removed (emitting `dns_cache_expired` at `DEBUG`); valid hits refresh LRU ordering via `move_to_end` and return a fresh `list(entry.ips)` copy so caller mutations cannot corrupt cached state.
-  - `put(host, port, ips)` stores non-empty validated IP tuples when `capacity > 0` and `ttl > 0`, refreshes LRU position, and evicts the least-recently-used entries (`popitem(last=False)`) when `len(_entries) > capacity` (emitting `dns_cache_evicted` at `DEBUG`).
+  - `DNSCache(capacity=DEFAULT_DNS_CACHE_CAPACITY, ttl=DEFAULT_DNS_CACHE_TTL_SECONDS)` is a bounded in-memory TTL and LRU cache backed by `OrderedDict[str, DNSCacheEntry]`.
+  - Keys are normalized via `_normalize_dns_key(host)` to `host.strip("[]").lower().rstrip(".")`. The port is not part of the key: one name has one entry for all ports, and a lookup from any port counts as use for LRU but does not extend the TTL. Unicode and Punycode spellings of a domain are different keys.
+  - `get(host)` checks whether an entry exists and `expires_at > time.monotonic()`. Expired entries are lazily removed (emitting `dns_cache_expired` at `DEBUG`); valid hits refresh LRU ordering via `move_to_end` and return a fresh `list(entry.ips)` copy so caller mutations cannot corrupt cached state.
+  - `put(host, ips)` stores non-empty validated IP tuples when `capacity > 0` and `ttl > 0`, refreshes LRU position, and evicts the least-recently-used entries (`popitem(last=False)`) when `len(_entries) > capacity` (emitting `dns_cache_evicted` at `DEBUG`).
   - `clear_dns_cache()` resets the process-local `_dns_cache` singleton (invoked automatically before and after every pytest test by the `autouse` `_clear_dns_cache` fixture in [`tests/conftest.py`](file:///home/src/tests/conftest.py)).
-- [`resolve_and_validate_host(host, port=80, *, forbidden_networks=None)`](file:///home/src/wishenka/items/ssrf.py#L563-L693) & Policy-Isolated Single-Flight Coalescing (`_in_flight_resolutions`):
+- [`resolve_and_validate_host(host, port=80, *, forbidden_networks=None)`](file:///home/src/wishenka/items/ssrf.py#L559-L689) & Policy-Isolated Single-Flight Coalescing (`_in_flight_resolutions`):
   - Resolves `active_networks` from explicit `forbidden_networks` or the active `SSRFPolicy` (`_active_policy_var` / `get_default_ssrf_policy()`).
   - If `host` is a direct IP literal, validates it directly against `active_networks` and baseline safety checks without touching `_dns_cache`.
-  - For domain names, checks `_dns_cache.get(clean_host, port)` first; on hit, **re-validates every cached IP** against `active_networks` before logging `dns_cache_hit` (`DEBUG`, with `forbidden_cidr_count`) and returning. If a cached IP violates a stricter active policy's `forbidden_networks`, logs `ssrf_blocked` (`WARNING`, `cache_revalidation=True`, `forbidden_cidr_count`) and raises [`SSRFBlockedError`](file:///home/src/wishenka/items/exceptions.py#L26) without evicting the shared `_dns_cache` entry for other callers.
-  - On cache miss, coalesces concurrent lookups on the same event loop via `_in_flight_resolutions` (`WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_FlightKey, _Flight]]`). `_FlightKey` is `(_normalize_dns_key(clean_host, port), active_networks)`, so requests under differing CIDR policies never share a check. `_Flight(task, waiters)` holds a shared `asyncio.Task` and the number of callers waiting for it (`WISHENKA-279`):
+  - For domain names, checks `_dns_cache.get(clean_host)` first; on hit, **re-validates every cached IP** against `active_networks` before logging `dns_cache_hit` (`DEBUG`, with `forbidden_cidr_count`) and returning. If a cached IP violates a stricter active policy's `forbidden_networks`, logs `ssrf_blocked` (`WARNING`, `cache_revalidation=True`, `forbidden_cidr_count`) and raises [`SSRFBlockedError`](file:///home/src/wishenka/items/exceptions.py#L26) without evicting the shared `_dns_cache` entry for other callers.
+  - **Sharing across ports** (`WISHENKA-280`): cached and in-flight results are reused for any port of the same name, so an `http` → `https` redirect needs one lookup for an ASCII name without `xn--` labels. `getaddrinfo` gets the port of the caller that created the check, and only the IP addresses are kept; this assumes the address set does not depend on the port. A call for port 443 may therefore use addresses resolved up to 60 seconds earlier for port 80, and a cached address forbidden by a stricter policy is refused on every port until the entry expires. The port still applies to the connection: `_pinned_ips_var` stays keyed by `(clean_host, port)`.
+  - On cache miss, coalesces concurrent lookups on the same event loop via `_in_flight_resolutions` (`WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_FlightKey, _Flight]]`). `_FlightKey` is `(_normalize_dns_key(clean_host), active_networks)`, so callers on different ports share a check, while requests under differing CIDR policies never do. `_Flight(task, waiters)` holds a shared `asyncio.Task` and the number of callers waiting for it (`WISHENKA-279`):
     - If the registered task is not done, the caller logs `dns_single_flight_coalesced` (`DEBUG`) and joins it through `_join_flight`, without another `loop.getaddrinfo` call.
     - Otherwise, the caller logs `dns_cache_miss` (`DEBUG`), creates a task running `_run_shared_resolution` with `asyncio.create_task`, attaches the `_on_flight_done` done-callback, registers the `_Flight` (unless the task is already done) and joins it the same way. The caller that created the task (the leader) only waits, like any follower.
     - The task calls `_resolve_and_validate_uncached(host, clean_host, port, active_networks)` (`await loop.getaddrinfo(clean_host, port, proto=socket.IPPROTO_TCP)`), which verifies that **all** resolved IP addresses pass `_is_ip_safe_for_networks(ip_obj, active_networks)` and immediately raises [`SSRFBlockedError`](file:///home/src/wishenka/items/exceptions.py#L26) otherwise. The task caches a non-empty result and removes its own registry entry in the same step.
@@ -252,19 +253,23 @@ Provides policy resolution from application settings, credential redaction, non-
     - `_drop_flight` removes an entry only if it still holds the same task, so an old check cannot remove a newer one. `_on_flight_done` also retrieves the task's exception, so asyncio does not report it as never retrieved.
   - Log privacy follows the caller that **created** the task. `create_task` gets no `context=` argument, so the task inherits that caller's `contextvars`, which `_PrivatePreviewFilter` in [`wishenka/bot/capture.py`](file:///home/src/wishenka/bot/capture.py) reads on every `wishenka.items` record. Keep it that way: an empty context would log private link previews. This also holds after the leader is cancelled:
     - Private leader: the task's records (`dns_resolution_start`, `dns_resolution_success`, `dns_resolution_failed`, `ssrf_blocked`, `dns_cache_evicted`) are suppressed even if only public callers still wait. They get the outcome, but `ssrf.py` writes no `ssrf_blocked` for it.
-    - Public leader: those records are written even if only private callers still wait. They can name the host (in the leader's spelling), IP addresses or the DNS error, and `dns_cache_evicted` can name another, evicted host.
+      - Case 2, a public follower joins a live private leader (no cancellation needed): of the DNS check, the public call logs only `dns_single_flight_coalesced`. It loses the `ssrf.py` block record (`ssrf_blocked`) and the DNS-failure record (`dns_resolution_failed`), as well as `dns_cache_miss`, `dns_resolution_start`, `dns_resolution_success` and any `dns_cache_evicted`.
+      - On a block, `ItemPreviewService.fetch_preview` still writes `item_preview_ssrf_blocked`; direct callers of `resolve_and_validate_host` have no such record. That event does not replace `dns_resolution_failed`.
+    - Public leader (case 1: it is cancelled and only private followers wait): those records are written even if only private callers still wait. They can name the host (in the leader's spelling), IP addresses or the DNS error, and `dns_cache_evicted` can name another, evicted host.
+    - Across ports (`WISHENKA-280`): both mixed private/public cases now also happen between callers on different ports (for example 80 and 443), which used to run separate checks. A public call can also get `dns_cache_hit` from a result that a private call on another port resolved, with no public record of the DNS query.
     - Reachability: both mixed cases need private and public callers in one process, that is, only if the bot and the web application shared a process. `_preview_active` is set only by the bot, which runs as a separate process (`python -m wishenka.bot`), and the registry and cache are per process.
-    - Status: whether to accept the public-leader behaviour or suppress those records is **pending the user's decision** (see `ai-tasks/WISHENKA-279/60-tech-debt.md`). It is not approved.
+    - Status: the decision is **open** ([WISHENKA-404](https://pypost.atlassian.net/browse/WISHENKA-404)). Neither case is **approved** by the user, including the cross-port loss of the block record; each is to be kept or changed separately (see `ai-tasks/WISHENKA-280/60-tech-debt.md`).
   - Limits:
     - Cancellation stops only the `asyncio` task. A system `getaddrinfo` call already running in an executor thread finishes on its own, and the next check starts another one.
     - With `asyncio.eager_task_factory` (not used in this project), a call created right after the last waiter's `cancel()` can join the old check before the cancellation is handled.
     - Stopping a check is not logged. At `DEBUG`, `dns_resolution_start` with no later `dns_resolution_success`, `dns_resolution_failed` or `ssrf_blocked` means the check is unfinished, was stopped, or failed with an unexpected error. If all callers are cancelled after such a failure, it is not logged at all.
+    - For a name whose first label is non-ASCII or `xn--`, the pre-check and the connect use different spellings, so an `http` → `https` redirect still makes 2 lookups, one per spelling, each serving both ports ([WISHENKA-405](https://pypost.atlassian.net/browse/WISHENKA-405)).
     - Tests do not yet pin per-waiter list copies or cancellation through `anyio` / `asyncio.timeout` scopes: [WISHENKA-403](https://pypost.atlassian.net/browse/WISHENKA-403).
   - **No Negative Caching**: `SSRFBlockedError`, `socket.gaierror`, `OSError`, and empty resolution results (`[]`) are **never** stored in `_dns_cache`. Only non-empty IP lists where every address passed validation are cached.
   - Covered by [`tests/test_dns_cache.py`](file:///home/src/tests/test_dns_cache.py) and [`tests/test_ssrf_configurable_settings.py`](file:///home/src/tests/test_ssrf_configurable_settings.py).
-- [`_pinned_ips_var`](file:///home/src/wishenka/items/ssrf.py#L696-L699):
+- [`_pinned_ips_var`](file:///home/src/wishenka/items/ssrf.py#L692-L695):
   - `ContextVar[dict[tuple[str, int], list[str]] | None]` that isolates validated IP lists per async task keyed by `(clean_host, port)` across concurrent requests.
-- [`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L702-L845):
+- [`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L698-L841):
   - Subclass of `httpcore.AsyncNetworkBackend` wrapping the connection pool's inner network backend and holding an optional pinned `policy: SSRFPolicy | None`.
   - `connect_tcp`: reads pinned IPs for `(host.strip("[]"), port)` from `_pinned_ips_var`; on pinned-cache miss, resolves `active_policy = resolve_ssrf_policy(policy=self._policy)`, logs `ssrf_pinned_cache_miss` (`DEBUG` with `policy_source` `"pinned"`/`"ambient"` and `forbidden_cidr_count`), and calls `resolve_and_validate_host(clean_host, port)` inside `with _use_ssrf_policy(active_policy):`. Raises `httpcore.ConnectError` if the validated IP list is empty. Otherwise it deduplicates the IPs (keeping their order) and passes them to `race_connect` with `budget=timeout`. Only numeric IPs reach `self._inner.connect_tcp(host=ip, ...)`, never the raw hostname. Every attempt gets the same `port`, `timeout`, `local_address` and `socket_options` (a one-shot iterable is copied to a list first).
   - Results of a failed connection, after one `ssrf_all_pinned_connects_failed` event:
@@ -312,7 +317,7 @@ Provides policy resolution from application settings, credential redaction, non-
     2. IPv6 and IPv4 addresses are not interleaved. Four or more IPv6 addresses that drop packets, listed first, keep IPv4 from being tried. A fast failure (no route) does not cause this.
     3. A slow address behind unresponsive ones gets only the remaining time: at position 2, 3 or 4 of a 2.0s budget, 1.75s, 1.5s or 1.25s.
     4. The 0.25s delay does not scale with the budget. With unresponsive addresses, a 0.2s budget starts one attempt, 0.5s two, 0.75s three and 0.8s four.
-- [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L916-L1091):
+- [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L912-L1087):
   - Subclass of `httpx.AsyncBaseTransport` (not `httpx.AsyncHTTPTransport`) that composes `httpcore.AsyncConnectionPool` via public constructor parameters (`ssl_context` from `httpx.create_ssl_context`, `max_connections`, `max_keepalive_connections`, `keepalive_expiry`, `http1`, `http2`, `local_address`, `retries`, `socket_options`, and `network_backend=SSRFSafeNetworkBackend(...)`).
   - Accepts optional keyword-only `policy: SSRFPolicy | None = None`, `settings: Settings | None = None` (mutually exclusive; specifying either pins `self._policy` and emits `ssrf_policy_configured` at `DEBUG`, whereas zero-arg construction validates ambient `get_default_ssrf_policy()` at init if `_active_policy_var` is unset so invalid `WISHENKA_SSRF_*` env vars fail fast while keeping `self._policy = None`), and `inner_backend: httpcore.AsyncNetworkBackend | None = None` (defaulting to `httpcore.AnyIOBackend()`).
   - Fails closed (`RuntimeError` and `WARNING` log `ssrf_transport_rejected` with `reason="proxy"` or `"uds"`) if `proxy` or `uds` is passed as non-`None`. Exposes a read-only `network_backend` property returning the installed `SSRFSafeNetworkBackend`.
@@ -621,13 +626,13 @@ whose IP enters `ssrf_forbidden_cidrs`), the entry is evicted from `self.cache.e
 `preview_cache_revalidation_evicted` is logged (`DEBUG`), and the request degrades gracefully to
 `fallback_reason="ssrf_blocked"`. Outbound requests reject URL credentials and do not retain or
 send cookies; opaque clients and unapproved proxy transports are rejected before dispatch. DNS
-resolutions performed by [`resolve_and_validate_host`](file:///home/src/wishenka/items/ssrf.py#L563-L693)
-are cached in-memory via [`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L312-L375)
-(`DEFAULT_DNS_CACHE_TTL_SECONDS = 60.0`, `DEFAULT_DNS_CACHE_CAPACITY = 512`) with per-event-loop
+resolutions performed by [`resolve_and_validate_host`](file:///home/src/wishenka/items/ssrf.py#L559-L689)
+are cached in-memory via [`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L312-L371)
+(`DEFAULT_DNS_CACHE_TTL_SECONDS = 60.0`, `DEFAULT_DNS_CACHE_CAPACITY = 512`), keyed by hostname and shared across ports, with per-event-loop
 single-flight coalescing ([WISHENKA-94](https://pypost.atlassian.net/browse/WISHENKA-94)) and
 cache-hit CIDR revalidation, while outbound connections via
-[`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L916-L1091) and
-[`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L702-L845) pin validated IP
+[`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L912-L1087) and
+[`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L698-L841) pin validated IP
 addresses per request and redirect hop to prevent DNS rebinding (TOCTOU;
 [WISHENKA-92](https://pypost.atlassian.net/browse/WISHENKA-92)). Both route selection and
 connection-layer IP pinning use supported public APIs (`httpx.AsyncBaseTransport` and
@@ -881,7 +886,7 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
   - `CassetteMode.REPLAY` (`"replay"`, default): offline playback; a missing interaction logs
     `cassette_miss` and raises `CassetteMissError`. It does not seed the shared DNS cache. The
     CLI `--verify` uses a private fixture-only preview fetcher, so verification needs no DNS.
-  - `CassetteMode.RECORD` (`"record"`): Replays existing interactions on hit; on miss, dispatches the request through `inner_transport` (defaulting to [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L916-L1091)), sanitizes the interaction, appends it to the cassette, and saves the YAML file.
+  - `CassetteMode.RECORD` (`"record"`): Replays existing interactions on hit; on miss, dispatches the request through `inner_transport` (defaulting to [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L912-L1087)), sanitizes the interaction, appends it to the cassette, and saves the YAML file.
   - `CassetteMode.REFRESH` (`"refresh"`): Always fetches fresh responses through `inner_transport`, sanitizes request and response data, replaces matching interactions in the cassette, and saves the YAML file.
   - Mode resolution checks the explicit `mode` parameter first and falls back to the `WISHENKA_CASSETTE_MODE` environment variable (defaulting to `"replay"`).
 - **Data Models & VCR YAML Schema**:
@@ -1299,7 +1304,7 @@ except ResponseBodyTooLargeError as exc:
 
 ### 6. Direct IP, Hostname Validation, Policy Resolution, and DNS Cache Management
 
-Use [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L49-L77), [`get_default_ssrf_policy`](file:///home/src/wishenka/items/ssrf.py#L196-L211), [`resolve_ssrf_policy`](file:///home/src/wishenka/items/ssrf.py#L227-L242), [`redact_url_credentials`](file:///home/src/wishenka/items/ssrf.py#L112-L120), [`is_ip_safe`](file:///home/src/wishenka/items/ssrf.py#L284-L296), [`resolve_and_validate_host`](file:///home/src/wishenka/items/ssrf.py#L563-L693), [`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L312-L375), and [`clear_dns_cache`](file:///home/src/wishenka/items/ssrf.py#L394-L396):
+Use [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L49-L77), [`get_default_ssrf_policy`](file:///home/src/wishenka/items/ssrf.py#L196-L211), [`resolve_ssrf_policy`](file:///home/src/wishenka/items/ssrf.py#L227-L242), [`redact_url_credentials`](file:///home/src/wishenka/items/ssrf.py#L112-L120), [`is_ip_safe`](file:///home/src/wishenka/items/ssrf.py#L284-L296), [`resolve_and_validate_host`](file:///home/src/wishenka/items/ssrf.py#L559-L689), [`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L312-L371), and [`clear_dns_cache`](file:///home/src/wishenka/items/ssrf.py#L390-L392):
 
 ```python
 import ipaddress
@@ -1336,7 +1341,7 @@ assert is_ip_safe("::ffff:127.0.0.1") is False  # IPv6-mapped IPv4 loopback
 
 # Asynchronous DNS resolution check (caches validated public IPs for 60s TTL,
 # revalidates cached hits against active forbidden_networks, and isolates
-# single-flight coalescing per (host, port, active_networks))
+# single-flight coalescing per (hostname, active_networks); ports share both)
 resolved_ips = await resolve_and_validate_host("example.com", port=443)
 assert len(resolved_ips) > 0
 
@@ -1348,8 +1353,8 @@ custom_cache = DNSCache(
     capacity=DEFAULT_DNS_CACHE_CAPACITY,
     ttl=DEFAULT_DNS_CACHE_TTL_SECONDS,
 )
-custom_cache.put("Shop.Example.COM.", 443, ["93.184.216.34"])
-assert custom_cache.get("shop.example.com", 443) == ["93.184.216.34"]
+custom_cache.put("Shop.Example.COM.", ["93.184.216.34"])
+assert custom_cache.get("shop.example.com") == ["93.184.216.34"]
 
 try:
     await resolve_and_validate_host("localhost", port=80)
@@ -1647,7 +1652,7 @@ Configurable SSRF defaults and validation live in [`wishenka/config.py`](file://
   - `ssrf_max_response_bytes` (`WISHENKA_SSRF_MAX_RESPONSE_BYTES`): `int = Field(default=DEFAULT_SSRF_MAX_RESPONSE_BYTES, ge=1)`. Pre-validator `_validate_ssrf_max_response_bytes` rejects `bool` and `float` before Pydantic `int` parsing, failing fast with `pydantic.ValidationError` on `0`, negative values, blanks, or non-integer strings.
   - `ssrf_allowed_schemes` (`WISHENKA_SSRF_ALLOWED_SCHEMES`): `Annotated[tuple[str, ...], NoDecode] = DEFAULT_SSRF_ALLOWED_SCHEMES`. Suppressing `pydantic-settings` auto-JSON decoding with `NoDecode` allows [`_parse_env_string_tuple`](file:///home/src/wishenka/config.py#L38-L65) to accept **both** JSON arrays (`'["https"]'`) and comma-separated strings (`'https'`, `'http, https'`), as well as Python string iterables. Validator [`_validate_ssrf_allowed_schemes`](file:///home/src/wishenka/config.py#L143-L163) rejects blank strings, empty comma segments (e.g. `"http, "`), internal whitespace, `"/"`, `":"`, non-strings, empty sequences (`()` / `'[]'`), and schemes outside `SUPPORTED_SSRF_SCHEMES = frozenset({"http", "https"})`, normalizing to lowercase and deduplicating in order.
   - `ssrf_forbidden_cidrs` (`WISHENKA_SSRF_FORBIDDEN_CIDRS`): `Annotated[tuple[str, ...], NoDecode] = DEFAULT_SSRF_FORBIDDEN_CIDRS`. Accepts **both** JSON arrays (`'["93.184.216.0/24"]'`) and comma-separated strings (`'93.184.216.0/24, 2001:db8::/32'`), plus Python string iterables. Validator [`_validate_ssrf_forbidden_cidrs`](file:///home/src/wishenka/config.py#L165-L183) rejects blank strings (`""`, `"   "`), empty comma segments (`"10.0.0.0/8, "`), entries containing whitespace, non-strings, and invalid CIDR syntax (`ipaddress.ip_network(item, strict=False)`), canonicalizing via `str(network)` and deduplicating in order. Empty sequences (`()` / `'[]'`) are accepted and represent zero additional configured CIDRs; baseline IP safety invariants in `is_ip_safe` remain unconditional.
-- **Propagation**: `Settings` compiles to [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L49-L77) and flows through [`create_app`](file:///home/src/wishenka/web/app.py#L185-L193), [`preview_item_input`](file:///home/src/wishenka/web/routes/items_ui.py#L479-L481) fallback, [`wishenka.bot.__main__.run()`](file:///home/src/wishenka/bot/__main__.py#L85), [`safe_direct_route`](file:///home/src/wishenka/items/fetcher.py#L218-L232), [`validate_url`](file:///home/src/wishenka/items/fetcher.py#L70-L99), [`UrlMetadataService`](file:///home/src/wishenka/items/fetcher.py#L280-L522), [`ItemPreviewService`](file:///home/src/wishenka/items/service.py#L67-L532), and [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L916-L1091). Zero-argument callers resolve the ambient `get_default_ssrf_policy()` (cached per env/`.env` snapshot) or active `_active_policy_var`. `wishenka/config.py` imports no internal `wishenka.*` modules and emits no logs, keeping startup validation fail-fast and dependency-cycle free.
+- **Propagation**: `Settings` compiles to [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L49-L77) and flows through [`create_app`](file:///home/src/wishenka/web/app.py#L185-L193), [`preview_item_input`](file:///home/src/wishenka/web/routes/items_ui.py#L479-L481) fallback, [`wishenka.bot.__main__.run()`](file:///home/src/wishenka/bot/__main__.py#L85), [`safe_direct_route`](file:///home/src/wishenka/items/fetcher.py#L218-L232), [`validate_url`](file:///home/src/wishenka/items/fetcher.py#L70-L99), [`UrlMetadataService`](file:///home/src/wishenka/items/fetcher.py#L280-L522), [`ItemPreviewService`](file:///home/src/wishenka/items/service.py#L67-L532), and [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L912-L1087). Zero-argument callers resolve the ambient `get_default_ssrf_policy()` (cached per env/`.env` snapshot) or active `_active_policy_var`. `wishenka/config.py` imports no internal `wishenka.*` modules and emits no logs, keeping startup validation fail-fast and dependency-cycle free.
 
 | Setting / Env Var / Constant | Default Value | Description |
 | --- | --- | --- |
@@ -1656,7 +1661,7 @@ Configurable SSRF defaults and validation live in [`wishenka/config.py`](file://
 | `SUPPORTED_SSRF_SCHEMES` | `frozenset({"http", "https"})` | Closed set of schemes accepted by `Settings` and `SSRFPolicy` validation. |
 | `ssrf_forbidden_cidrs` / `WISHENKA_SSRF_FORBIDDEN_CIDRS` / `FORBIDDEN_NETWORKS` | 20 default IPv4/IPv6 CIDRs (`DEFAULT_SSRF_FORBIDDEN_CIDRS`) | Configurable CIDR blocklist (JSON array or CSV string); merged with unconditional baseline IP safety checks. |
 | `DEFAULT_DNS_CACHE_TTL_SECONDS` | `60.0` (60 seconds) | Monotonic TTL for cached SSRF-validated DNS resolutions in `DNSCache`. |
-| `DEFAULT_DNS_CACHE_CAPACITY` | `512` | Maximum normalized `(host, port)` entries in `DNSCache` before LRU eviction. |
+| `DEFAULT_DNS_CACHE_CAPACITY` | `512` | Maximum normalized hostnames in `DNSCache` before LRU eviction. |
 | `DEFAULT_TIMEOUT` | `httpx.Timeout(4.0, connect=2.0)` | `connect=2.0s` is the shared budget of one TCP connection across all pinned IPs (TLS handshake: same limit, counted separately). `4.0s` limits each read, write or pool wait. No total deadline. |
 | `CONNECT_ATTEMPT_DELAY_SECONDS` | `0.25` | Delay before the next pinned IP is tried while earlier attempts are pending (`wishenka/items/dialer.py`; not configurable). |
 | `MAX_PARALLEL_CONNECT_ATTEMPTS` | `4` | Maximum unfinished attempts per connection (`wishenka/items/dialer.py`; not configurable). |
@@ -1809,12 +1814,12 @@ All events are logged via structured extra dictionaries under logger names `"wis
 | `ssrf_transport_closed` | `DEBUG` | — | `SSRFSafeTransport.aclose()` closed the underlying `httpcore.AsyncConnectionPool`. |
 | `payload_size_violation` | `WARNING` | `url`, `content_length` or `streamed_bytes`, `max_allowed`, `reason` | `Content-Length` (`"content_length_exceeded"`) or streaming chunks (`"stream_chunk_overflow"`) exceed configured `self.max_bytes` (credential-redacted `url`). |
 | `fetch_and_extract_fallback` | `WARNING` | `url`, `error` | `UrlMetadataService.fetch_and_extract` caught fetch/parse failure and returned fallback `ExtractedMetadata`. `url` is sanitized; for an uncleanable link it is `[invalid-url]` and `error` is the exception class name. |
-| `dns_cache_hit` | `DEBUG` | `host`, `port`, `ip_count`, `forbidden_cidr_count` | Unexpired SSRF-validated IP list returned from `DNSCache` after active-policy CIDR revalidation. |
-| `dns_cache_miss` | `DEBUG` | `host`, `port` | Cold or expired hostname with no unfinished check to join: the caller creates the shared resolution task. |
-| `dns_single_flight_coalesced` | `DEBUG` | `host`, `port` | Concurrent request joined an already in-flight DNS resolution on the same event loop. |
-| `dns_cache_expired` | `DEBUG` | `host`, `port` | Cached DNS entry's monotonic TTL elapsed and was lazily removed on lookup. |
-| `dns_cache_evicted` | `DEBUG` | `evicted_host`, `evicted_port`, `capacity` | Least-recently-used DNS cache entry evicted to stay within `capacity`. |
-| `dns_resolution_start` | `DEBUG` | `host`, `clean_host`, `port` | Starting asynchronous DNS resolution. |
+| `dns_cache_hit` | `DEBUG` | `host`, `port` (current call), `ip_count`, `forbidden_cidr_count` | Unexpired SSRF-validated IP list returned from `DNSCache` after active-policy CIDR revalidation. The result may have been resolved for another port. |
+| `dns_cache_miss` | `DEBUG` | `host`, `port` (initiator) | Cold or expired hostname with no unfinished check to join: the caller creates the shared resolution task. |
+| `dns_single_flight_coalesced` | `DEBUG` | `host`, `port` (joining call) | Concurrent request joined an already in-flight DNS resolution on the same event loop. |
+| `dns_cache_expired` | `DEBUG` | `host` | Cached DNS entry's monotonic TTL elapsed and was lazily removed on lookup. |
+| `dns_cache_evicted` | `DEBUG` | `evicted_host`, `capacity` | Least-recently-used DNS cache entry evicted to stay within `capacity`. |
+| `dns_resolution_start` | `DEBUG` | `host` (raw input), `clean_host`, `port` (initiator, used for the DNS query) | Starting asynchronous DNS resolution. |
 | `dns_resolution_success` | `DEBUG` | `host`, `resolved_ips` | Successfully resolved hostname to safe IPs. |
 | `dns_resolution_failed` | `INFO` | `host`, `error` | Host failed to resolve (NXDOMAIN, gaierror). |
 | `ssrf_pinned_cache_miss` | `DEBUG` | `host`, `port`, `policy_source` (`"pinned"` / `"ambient"`), `forbidden_cidr_count` | Defense-in-depth fallback resolution when `_pinned_ips_var` has no entry for `(host, port)`. |
@@ -1824,6 +1829,21 @@ All events are logged via structured extra dictionaries under logger names `"wis
 | `ssrf_surplus_connection_close_failed` | `DEBUG` | `error` | Closing a surplus stream failed (`wishenka/items/dialer.py`); the connection result is unchanged. |
 | `ssrf_request_dispatch` | `DEBUG` | `url`, `host`, `scheme`, `pinned_ip_count` | Outbound request verified, IPs pinned, and request dispatched. |
 | `url_fetch_success` | `INFO` | `url`, `effective_url`, `bytes` | Successfully streamed and decoded response body. |
+
+##### Matching DNS Records
+
+A `port` field names the port of the call that produced the record, not a property of the cached or shared result. `dns_resolution_success`, `dns_resolution_failed` and `ssrf_blocked` carry no port.
+
+- `host` is not spelled the same way everywhere. Search by name ignoring case, trailing dots and square brackets. For an IDN name search both the Unicode and the Punycode spelling (the pre-check and the connect-time lookup can differ, WISHENKA-405):
+  - `dns_cache_hit`, `dns_cache_miss` and `dns_single_flight_coalesced`: brackets stripped, original case and trailing dots kept;
+  - `dns_resolution_start`: `host` is the raw input; `clean_host` is a separate field with brackets stripped;
+  - `dns_cache_expired` (`host`) and `dns_cache_evicted` (`evicted_host`): the normalized name;
+  - `dns_resolution_failed` and, for domain names, `dns_resolution_success`: brackets stripped, in the spelling of the check's creator;
+  - `ssrf_blocked` from the resolver or cache revalidation, and `dns_resolution_success` for an IP literal: the raw input;
+  - `ssrf_blocked` for credentials or a disallowed scheme: the host as parsed from the URL (`request.url.host` in the transport), not the raw input.
+- `dns_cache_hit` has only the current call's port, and `dns_single_flight_coalesced` only the joining call's port. The port of the DNS query is in the earlier `dns_cache_miss` and `dns_resolution_start` for the same name.
+- With different forbidden-network sets, one name can have two checks. `dns_cache_miss` and `dns_single_flight_coalesced` do not name the set, so a join cannot always be matched to its check. The same applies to `dns_cache_hit`: it does not say which check filled the entry (its `forbidden_cidr_count` describes the current caller).
+- If a private preview created the check, its `dns_cache_miss` and `dns_resolution_start` are suppressed. A public call, also on another port, can then log `dns_cache_hit` or `dns_single_flight_coalesced` with no record of the DNS query. This is the current behaviour; whether to change it is part of the open decision (WISHENKA-404).
 
 #### 3. TMA HTMX Wish Item UI Events (`wishenka.web.items_ui`)
 

@@ -22,12 +22,11 @@ def test_cassette_replay_does_not_modify_global_dns_cache() -> None:
     path = Path(__file__).parent / "cassettes" / "marketplaces" / "ozon_product.yaml"
     cassette = Cassette.load(path)
     url = httpx.URL(cassette.interactions[0].request.uri)
-    port = url.port or 443
     clear_dns_cache()
     try:
-        _dns_cache.put(url.host, port, ["8.8.8.8"])
+        _dns_cache.put(url.host, ["8.8.8.8"])
         CassetteTransport(cassette, mode=CassetteMode.REPLAY)
-        assert _dns_cache.get(url.host, port) == ["8.8.8.8"]
+        assert _dns_cache.get(url.host) == ["8.8.8.8"]
     finally:
         clear_dns_cache()
 
@@ -43,14 +42,14 @@ async def test_cassette_record_does_not_modify_global_dns_cache() -> None:
 
     clear_dns_cache()
     try:
-        _dns_cache.put("shop.example", 443, ["8.8.8.8"])
+        _dns_cache.put("shop.example", ["8.8.8.8"])
         transport = CassetteTransport(
             Cassette(),
             mode=CassetteMode.RECORD,
             inner_transport=httpx.MockTransport(record_response),
         )
         await transport.handle_async_request(httpx.Request("GET", "https://shop.example/item"))
-        assert _dns_cache.get("shop.example", 443) == ["8.8.8.8"]
+        assert _dns_cache.get("shop.example") == ["8.8.8.8"]
     finally:
         clear_dns_cache()
 

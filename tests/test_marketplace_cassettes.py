@@ -861,7 +861,7 @@ async def test_cassette_and_antibot_structured_logging_observability(
         )
 
     mock_origin = httpx.MockTransport(_mock_origin_handler)
-    _dns_cache.put("www.avito.ru", 443, ["93.184.216.34"])
+    _dns_cache.put("www.avito.ru", ["93.184.216.34"])
 
     with caplog.at_level(logging.DEBUG, logger="wishenka.items"):
         async with cassettes.cassette_client(
