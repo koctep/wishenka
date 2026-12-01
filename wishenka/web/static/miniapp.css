@@ -312,7 +312,7 @@ label { display: block; margin: .5rem 0; }
 .birthdate-form { margin: 0; padding: 0; box-shadow: none; }
 .quick-add-container {
   position: fixed;
-  bottom: 0;
+  bottom: var(--quick-add-keyboard-offset, 0px);
   left: 0;
   right: 0;
   padding: 0.75rem 1rem max(12px, env(safe-area-inset-bottom));
@@ -337,7 +337,11 @@ label { display: block; margin: .5rem 0; }
 @media (min-width: 480px) {
   .quick-add-row > input { flex: 1 1 10rem; }
 }
-main:has(#quick-add-bar) { padding-bottom: max(var(--quick-add-clearance), 9rem); }
+main:has(#quick-add-bar) {
+  padding-bottom: calc(
+    max(var(--quick-add-clearance), 9rem) + var(--quick-add-keyboard-offset, 0px)
+  );
+}
 .item-preview-card {
   transition: transform 0.2s ease, opacity 0.2s ease;
 }

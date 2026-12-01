@@ -208,6 +208,30 @@
   }
 
   /**
+   * Trigger Telegram WebApp haptic feedback when supported (Bot API >= 6.1).
+   * Silently no-ops in standard browsers or unsupported WebViews.
+   *
+   * @param {'impact' | 'selection'} kind - Feedback kind.
+   * @returns {void}
+   */
+  function triggerHaptic(kind) {
+    try {
+      const webApp = window.Telegram && window.Telegram.WebApp;
+      if (!webApp || typeof webApp.isVersionAtLeast !== 'function' ||
+          !webApp.isVersionAtLeast('6.1') || !webApp.HapticFeedback) {
+        return;
+      }
+      if (kind === 'impact') {
+        webApp.HapticFeedback.impactOccurred('light');
+      } else {
+        webApp.HapticFeedback.selectionChanged();
+      }
+    } catch (_) {
+      // Graceful degradation when WebApp SDK is unavailable or rejects calls.
+    }
+  }
+
+  /**
    * Handle delegated clicks for `[data-clear-target]` and `[data-qty-step][data-qty-target]`.
    *
    * @param {MouseEvent} evt - Click event.
@@ -225,6 +249,7 @@
       const container = selector ? document.querySelector(selector) : null;
       if (container) {
         container.innerHTML = '';
+        triggerHaptic('impact');
       }
       return;
     }
@@ -242,6 +267,7 @@
       const current = parseIntOr(String(input.value), min);
       const next = Math.min(max, Math.max(min, current + step));
       input.value = String(next);
+      triggerHaptic('selection');
     }
   }
 
@@ -264,8 +290,35 @@
     update();
   }
 
+  /**
+   * Keep `--quick-add-keyboard-offset` aligned with the visual viewport bottom inset
+   * so `#quick-add-bar` stays visible above the mobile virtual keyboard.
+   *
+   * @returns {void}
+   */
+  function trackQuickAddViewport() {
+    const bar = document.getElementById('quick-add-bar');
+    const vv = window.visualViewport;
+    if (!bar || !vv || typeof vv.addEventListener !== 'function') {
+      return;
+    }
+    const root = document.documentElement;
+    const update = () => {
+      try {
+        const offset = Math.max(0, Math.round(window.innerHeight - (vv.offsetTop + vv.height)));
+        root.style.setProperty('--quick-add-keyboard-offset', `${offset}px`);
+      } catch (_) {
+        root.style.setProperty('--quick-add-keyboard-offset', '0px');
+      }
+    };
+    vv.addEventListener('resize', update);
+    vv.addEventListener('scroll', update);
+    update();
+  }
+
   window.prepareCsrf = prepareCsrf;
   document.addEventListener('DOMContentLoaded', trackQuickAddClearance);
+  document.addEventListener('DOMContentLoaded', trackQuickAddViewport);
 
   document.addEventListener('DOMContentLoaded', () => {
     if (!document.body.hasAttribute('data-viewer-identified')) {

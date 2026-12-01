@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import html
 import logging
 import math
 import time
@@ -207,6 +206,34 @@ def _render_item_modal_error(
     )
 
 
+def _render_item_oob_resets(
+    request: Request,
+    *,
+    locale: SupportedLocale,
+    wishlist_id: int | None = None,
+    clear_preview: bool = False,
+    reset_quick_add: bool = False,
+    delete_empty_placeholder: bool = False,
+    close_modal: bool = False,
+    delete_card_id: int | None = None,
+) -> str:
+    """Render centralized OOB reset fragments for wish item HTMX responses."""
+    if reset_quick_add and wishlist_id is None:
+        raise ValueError("wishlist_id is required when reset_quick_add is True")
+    return templates.get_template("partials/item_oob_resets.html").render(
+        {
+            "request": request,
+            "wishlist_id": wishlist_id,
+            "locale": locale,
+            "clear_preview": clear_preview,
+            "reset_quick_add": reset_quick_add,
+            "delete_empty_placeholder": delete_empty_placeholder,
+            "close_modal": close_modal,
+            "delete_card_id": delete_card_id,
+        }
+    )
+
+
 def _render_created_item_response(
     request: Request,
     *,
@@ -225,17 +252,14 @@ def _render_created_item_response(
             **_editor_card_flags(),
         }
     )
-    placeholder = html.escape(t("web.item.quick_add_placeholder", locale), quote=True)
-    oob_html = (
-        f'<div id="quick-add-preview-target" hx-swap-oob="innerHTML"></div>\n'
-        f'<input type="text" id="quick-add-input" name="raw_input" value="" '
-        f'placeholder="{placeholder}" autocomplete="off" '
-        f'hx-post="/web/wishlists/{wishlist_id}/items/preview" '
-        f'hx-trigger="input changed delay:500ms, paste" '
-        f'hx-target="#quick-add-preview-target" hx-swap="innerHTML" '
-        f'hx-swap-oob="true" />\n'
-        f'<div id="empty-items-placeholder" hx-swap-oob="delete"></div>\n'
-        f'<div id="item-modal-container" hx-swap-oob="innerHTML"></div>'
+    oob_html = _render_item_oob_resets(
+        request,
+        locale=locale,
+        wishlist_id=wishlist_id,
+        clear_preview=True,
+        reset_quick_add=True,
+        delete_empty_placeholder=True,
+        close_modal=True,
     )
     return HTMLResponse(
         content=f"{card_html}\n{oob_html}",
@@ -1217,7 +1241,11 @@ async def submit_edit_item(
             **_editor_card_flags(),
         }
     )
-    close_modal_oob = '<div id="item-modal-container" hx-swap-oob="innerHTML"></div>'
+    close_modal_oob = _render_item_oob_resets(
+        request,
+        locale=locale,
+        close_modal=True,
+    )
     return HTMLResponse(
         content=f"{card_html}\n{close_modal_oob}",
         status_code=status.HTTP_200_OK,
@@ -1578,11 +1606,13 @@ async def archive_item_ui(
         },
     )
 
-    oob_html = (
-        f'<div id="item-card-{item_id}" hx-swap-oob="delete"></div>\n'
-        '<div id="item-modal-container" hx-swap-oob="innerHTML"></div>\n'
-        f"{_archived_section_html(request, wishlist_id, archived, locale)}"
+    oob_resets = _render_item_oob_resets(
+        request,
+        locale=locale,
+        close_modal=True,
+        delete_card_id=item_id,
     )
+    oob_html = f"{oob_resets}\n{_archived_section_html(request, wishlist_id, archived, locale)}"
     return HTMLResponse(content=oob_html, status_code=status.HTTP_200_OK)
 
 
@@ -1643,10 +1673,15 @@ async def restore_item_ui(
             **_editor_card_flags(),
         }
     )
+    oob_resets = _render_item_oob_resets(
+        request,
+        locale=locale,
+        delete_empty_placeholder=True,
+    )
     return HTMLResponse(
         content=(
             f"{card_html}\n"
-            '<div id="empty-items-placeholder" hx-swap-oob="delete"></div>\n'
+            f"{oob_resets}\n"
             f"{_archived_section_html(request, wishlist_id, archived, locale)}"
         )
     )

@@ -1,0 +1,17 @@
+{% if clear_preview|default(false) %}
+<div id="quick-add-preview-target" hx-swap-oob="innerHTML"></div>
+{% endif %}
+{% if reset_quick_add|default(false) %}
+{% with oob=true %}
+    {% include "partials/item_quick_add_input.html" %}
+{% endwith %}
+{% endif %}
+{% if delete_empty_placeholder|default(false) %}
+<div id="empty-items-placeholder" hx-swap-oob="delete"></div>
+{% endif %}
+{% if close_modal|default(false) %}
+<div id="item-modal-container" hx-swap-oob="innerHTML"></div>
+{% endif %}
+{% if delete_card_id is defined and delete_card_id is not none %}
+<div id="item-card-{{ delete_card_id }}" hx-swap-oob="delete"></div>
+{% endif %}

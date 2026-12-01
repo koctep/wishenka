@@ -299,11 +299,16 @@ each action visible pending, success and error feedback. It adds no endpoint.
   (`reservations_list.html`) carry `class="btn"` to get the shared 44px geometry.
 - **Quick-add row**: `.quick-add-row` wraps (`flex-wrap`); the input has `flex: 1 1 100%` below
   480 px (at least `min(10rem, 100%)` wide) and `flex: 1 1 10rem` above it.
-- **Bar clearance**: `main:has(#quick-add-bar)` has
-  `padding-bottom: max(var(--quick-add-clearance), 9rem)`. The token defaults to
-  `calc(7.5rem + env(safe-area-inset-bottom, 0px))`; `trackQuickAddClearance()` in `app.js` sets it
-  to `bar.offsetHeight + 16` px through a `ResizeObserver`, so the last card stays above the bar
-  when the bar wraps or shows a preview. `:has()` needs Chromium 105+ (follow-up WISHENKA-309).
+- **Bar clearance and keyboard offset**: `main:has(#quick-add-bar)` has
+  `padding-bottom: calc(max(var(--quick-add-clearance), 9rem) + var(--quick-add-keyboard-offset, 0px))`.
+  `--quick-add-clearance` defaults to `calc(7.5rem + env(safe-area-inset-bottom, 0px))`;
+  `trackQuickAddClearance()` in `app.js` sets it to `bar.offsetHeight + 16` px through a
+  `ResizeObserver`, so the last card stays above the bar when the bar wraps or shows a preview.
+  `trackQuickAddViewport()` in `app.js` subscribes to `window.visualViewport` (`resize` and
+  `scroll`) and writes `--quick-add-keyboard-offset` (`Math.max(0, Math.round(window.innerHeight -
+  (vv.offsetTop + vv.height)))` px) to `document.documentElement.style`, which `.quick-add-container`
+  also reads via `bottom: var(--quick-add-keyboard-offset, 0px)` so the bar remains above the
+  mobile virtual keyboard. `:has()` needs Chromium 105+ (follow-up WISHENKA-309).
 
 #### Status and Feedback Regions
 
@@ -1345,11 +1350,16 @@ wish items without full-page reloads.
   `<div id="item-modal-container">` is the target of every modal, including the receipt dialog.
   Details: [gift-receipt.md](gift-receipt.md#mini-app-ui-wishenka-24).
 
-#### 9.2. Universal Quick Add Bar (`partials/item_quick_add.html`)
-- **Template**: [`wishenka/web/templates/partials/item_quick_add.html`](../../wishenka/web/templates/partials/item_quick_add.html).
+#### 9.2. Universal Quick Add Bar (`partials/item_quick_add.html`, `partials/item_quick_add_input.html`)
+- **Templates**: [`wishenka/web/templates/partials/item_quick_add.html`](../../wishenka/web/templates/partials/item_quick_add.html)
+  includes [`wishenka/web/templates/partials/item_quick_add_input.html`](../../wishenka/web/templates/partials/item_quick_add_input.html)
+  with `oob=false` so `#quick-add-input` has a single markup source of truth shared with OOB resets.
 - **Viewport Positioning**: Pinned to the bottom of the screen via `.quick-add-container` in
-  `static/miniapp.css` (`position: fixed; bottom: 0; padding-bottom: max(12px,
-  env(safe-area-inset-bottom))`). Interactive controls enforce `min-height: 44px` touch targets.
+  `static/miniapp.css` (`position: fixed; bottom: var(--quick-add-keyboard-offset, 0px);
+  padding-bottom: max(12px, env(safe-area-inset-bottom))`). `trackQuickAddViewport()` in
+  `static/app.js` updates `--quick-add-keyboard-offset` from `window.visualViewport` (`resize` and
+  `scroll` events) so the bar stays visible above the mobile virtual keyboard without inline HTML
+  `style` attributes. Interactive controls enforce `min-height: 44px` touch targets.
 - **Debounced Live Preview Trigger**: The input `#quick-add-input` (`name="raw_input"`) is bound
   with:
   - `hx-post="/web/wishlists/{{ wishlist.id }}/items/preview"`
@@ -1391,11 +1401,15 @@ wish items without full-page reloads.
 - **Response (`201 Created`)**:
   - Primary payload: Rendered [`partials/item_card.html`](../../wishenka/web/templates/partials/item_card.html)
     appended to `#items-list`.
-  - Out-of-Band (`hx-swap-oob`) fragments in the same response:
+  - Out-of-Band (`hx-swap-oob`) fragments in the same response, rendered via
+    `_render_item_oob_resets()` in `wishenka/web/routes/items_ui.py` using
+    [`partials/item_oob_resets.html`](../../wishenka/web/templates/partials/item_oob_resets.html)
+    (also used by `edit_item_ui`, `archive_item_ui`, and `restore_item_ui`):
     1. `<div id="quick-add-preview-target" hx-swap-oob="innerHTML"></div>` — clears the preview
        card.
-    2. `<input type="text" id="quick-add-input" ... value="" hx-swap-oob="true" />` — resets the
-       quick-add input field while preserving its HTMX attributes.
+    2. `<input type="text" id="quick-add-input" ... value="" hx-swap-oob="true" />` — included from
+       `partials/item_quick_add_input.html` with `oob=true`, resetting the quick-add input field
+       while preserving its HTMX attributes.
     3. `<div id="empty-items-placeholder" hx-swap-oob="delete"></div>` — removes the empty-list
        placeholder if present.
     4. `<div id="item-modal-container" hx-swap-oob="innerHTML"></div>` — closes the creation modal
@@ -1702,18 +1716,26 @@ of inline JavaScript and inline `on*` event handlers from SSR templates so a str
     plus the pending, rejection, reconciliation, retry, reload and deletion-outcome strings added
     by WISHENKA-291 (see
     [Personal Settings Screen](#personal-settings-screen-wishenka-291)).
-- **Delegated click handlers (`handleDelegatedClick` in `app.js`)**:
+- **Delegated click handlers, HapticFeedback, and visualViewport (`app.js`)**:
   - Replaces all six inline `onclick` attributes across three dynamically swapped partials using a
     single `document.addEventListener('click', handleDelegatedClick)` listener:
-    - `[data-clear-target]`: queries the target selector and sets `container.innerHTML = ''`. Used
-      by `partials/item_edit_modal.html` (`.btn-modal-close`, `.btn-cancel` ->
-      `#item-modal-container`), `partials/item_archive_modal.html` (`.btn-modal-close` ->
-      `#item-modal-container`), and `partials/item_preview_card.html` (`.btn-preview-dismiss` ->
-      `#quick-add-preview-target`).
-    - `[data-qty-step][data-qty-target]`: reads `data-qty-step` (`-1` or `1`) and steps the target
+    - `[data-clear-target]`: queries the target selector, sets `container.innerHTML = ''`, and
+      calls `triggerHaptic('impact')`. Used by `partials/item_edit_modal.html` (`.btn-modal-close`,
+      `.btn-cancel` -> `#item-modal-container`), `partials/item_archive_modal.html`
+      (`.btn-modal-close` -> `#item-modal-container`), and `partials/item_preview_card.html`
+      (`.btn-preview-dismiss` -> `#quick-add-preview-target`).
+    - `[data-qty-step][data-qty-target]`: reads `data-qty-step` (`-1` or `1`), steps the target
       `<input>` (`#item-quantity-input` in `partials/item_edit_modal.html`), clamping to
-      `[min, max]` with `DEFAULT_QTY_MIN = 1` and `DEFAULT_QTY_MAX = 1000` and falling back to `min`
-      when the input value is empty or `NaN`.
+      `[min, max]` with `DEFAULT_QTY_MIN = 1` and `DEFAULT_QTY_MAX = 1000` (falling back to `min`
+      when the input value is empty or `NaN`), and calls `triggerHaptic('selection')`.
+  - `triggerHaptic(kind)`: checks `window.Telegram && window.Telegram.WebApp`,
+    `webApp.isVersionAtLeast('6.1')`, and `webApp.HapticFeedback` inside `try/catch`, invoking
+    `impactOccurred('light')` when `kind === 'impact'` and `selectionChanged()` otherwise.
+    Gracefully no-ops in standard browsers or unsupported WebViews.
+  - `trackQuickAddViewport()`: registered on `DOMContentLoaded`; when `#quick-add-bar` and
+    `window.visualViewport` are present, subscribes to `resize` and `scroll` and sets
+    `--quick-add-keyboard-offset` on `document.documentElement.style` (`CSSOM` custom property,
+    compatible with strict `style-src 'self'` and `script-src 'self'`).
 - **Zero-inline-script / zero-inline-handler CSP readiness invariant and regression tests**:
   - Rendered HTML pages (`base.html` descendants) and dynamically loaded fragments must contain
     zero inline `<script>` elements (without `src`) and zero inline `on*` event-handler
@@ -1722,6 +1744,11 @@ of inline JavaScript and inline `on*` event handlers from SSR templates so a str
     HTTP serving, zero inline scripts/handlers on owner (`/web/wishlists/{id}`) and public share
     (`/share/{token}`) pages, `defer` script order, and zero `on*` attributes plus `data-*`
     controls on `item_edit_modal.html`, `item_archive_modal.html`, and `item_preview_card.html`.
+  - `tests/test_wishenka_104_csp_oob_repro.py` verifies `partials/item_quick_add_input.html` and
+    `partials/item_oob_resets.html` composition, absence of hardcoded OOB HTML literals in
+    `wishenka/web/routes/items_ui.py`, HTTP OOB parity across quick-add/edit/archive/restore, and
+    `triggerHaptic` / `trackQuickAddViewport` / `--quick-add-keyboard-offset` wiring in `app.js`
+    and `miniapp.css`.
   - `tests/test_receipt_static_script.py` enforces zero inline `<script>` elements on `base.html`
     pages, verifies `/static/app.js` serving and `defer` order, and keeps
     `X-Reorder-Refusal` in `wishlist.js`. `X-Receipt-Refusal` is read only in
