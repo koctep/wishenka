@@ -777,35 +777,96 @@ precedence are unchanged (see [users.md](users.md) and
 
 #### Architecture
 
-Server-rendered `settings.html` plus one controller, `initController()` in
-`wishenka/web/static/settings.js`. The server is authoritative; the controller keeps the last
-confirmed value per control and never stores a second copy of the data.
+Server-rendered `settings.html` plus one classic script, `wishenka/web/static/settings.js`. The
+server is authoritative; the script keeps the last confirmed value per notification control and
+never stores a second copy of the data.
+
+Since WISHENKA-300 the script is split into functions by section inside one IIFE.
+`initSettingsPage()` finds `.settings-page` and calls `initController(page)`, which only wires the
+parts together; sections do not call each other.
+
+| Function | Responsibility |
+| --- | --- |
+| `createUi(page)` | `text`, `byId`, `setFeedback`, `setPending`, `reportChecked`, `reloadAction` |
+| `createChange(ui, spec)` | The one send, classify, re-check and retry sequence |
+| `singleFlight()` | Lock that runs one task and ignores calls made while it is busy |
+| `createNotificationLink(page, ui)` | State shared by global toggles and list overrides |
+| `initGlobalNotifications(page, ui, link)` | Global toggles, including birthday reminders |
+| `initWishlistOverrides(page, ui, link)` | Per-list override selects |
+| `initBirthdate(ui)` | Birthday form, clear button and labels |
+| `initLocale(page, ui)` | Language buttons and reload decision |
+| `initDeletion(ui)` | Deletion preview, cancel and confirm |
+
+The request helpers (`trySend`, `readState`, `isDefiniteRejection`, `readErrorDetail` and others)
+stay at the top of the file. `createChange` is described under Usage below.
 
 - **States** per control or feedback region: `idle` (confirmed value), `pending` (control
   disabled, `aria-busy="true"` on global switches, `settings.saving` note), `saved`
   (`settings.saved`), `error` (localized message, value restored or reconciled) and `unknown`
   (read also failed: controls stay disabled, `Retry`).
-- **Serialization**: `exclusive(category, task)` queues mutations per notification category,
-  covering the global toggle and all list overrides of that category; an older response cannot
-  overwrite a newer effective value.
+- **Serialization**: `link.lockFor(category)` queues mutations per notification category,
+  covering the global toggle and all list overrides of that category, and disables those controls
+  while a task runs; an older response cannot overwrite a newer effective value. The requested
+  value is read in the event handler, before queuing. Birthdate and locale each have one
+  `singleFlight()` lock: a second action is ignored.
 - **Restore vs reconcile**: only `DEFINITE_REJECTIONS` (`401`, `403`, `404`, `422`, rejected before
-  any write) restore the last confirmed value. `5xx`, network loss and malformed success bodies
-  are ambiguous: the controller reads the truth back (`GET /api/profile/preferences`, the list
-  `GET`, or the profile preferences for birthdate and locale) and shows the committed value
-  (`settings.confirmed_after_error` or `settings.not_saved_after_error`). If the read fails too,
-  the affected controls become `unknown`, stay disabled and offer Retry (`settings.unknown_state`,
-  `settings.retry`) until a read succeeds.
+  any write) restore the previous state: toggles and selects return to the last confirmed value,
+  the birthday form keeps the draft, the pressed language does not change. Other failed statuses,
+  network loss and success bodies without the expected data are ambiguous (any `2xx` of the locale
+  change just reloads): the script reads the truth back (the list `GET` for an override,
+  `GET /api/profile/preferences` otherwise) and shows the committed value. Global toggles, lists
+  and birthday report `settings.confirmed_after_error` or `settings.not_saved_after_error`; for
+  the language see **Locale** below. If the read fails too, the controls stay disabled and the
+  region offers Retry (`settings.unknown_state`, `settings.retry`).
+- **Retry** only reads; it never sends the change again, and the previous message stays until the
+  new result. A second press during a pending retry is ignored for birthdate and locale and queued
+  (one more read) for global toggles and lists.
+- **Shared feedback areas** (known defect,
+  [WISHENKA-401](https://pypost.atlassian.net/browse/WISHENKA-401)): Retry does **not** always
+  stay until a read succeeds. `#global-notifications-feedback` serves four categories and
+  `#wishlist-notifications-feedback` serves all lists and categories. A new change or result in
+  such an area removes the Retry button of another setting and replaces its message, while that
+  setting stays `unknown` and disabled; only a page reload is then guaranteed to restore it, and
+  the page does not offer one. In the same areas, the first operation to finish hides the common
+  `settings.saving` note and sets `aria-busy="false"` while another is still running. A successful
+  global re-check also unlocks the lists of that category but leaves an old "unknown" message and
+  Retry in the wishlist area.
 - **Inherited badges**: after a global change they are derived from confirmed global and override
   values (`deriveInheritedBadges`); explicit overrides never change.
 - **Birthdate**: the form draft survives rejected saves; fields clear only after a confirmed
   clear. **Locale**: buttons use a CSRF fetch (`window.prepareCsrf`) instead of HTMX; the page
-  reloads only after confirmed success, otherwise `settings.locale_reload_needed` / Retry.
+  reloads after a `2xx` change. If the first re-check finds a language other than the page's, the
+  page shows `settings.locale_reload_needed` with a reload button; a retry that finds one reloads
+  at once. If the stored language is the page's, it reports `settings.refreshed` when that was the
+  requested one, otherwise `settings.not_saved_after_error`.
 - **Deletion**: preview (`GET /api/profile/deletion-preview`) must succeed before the confirm
   panel appears; `POST /api/profile/delete` is sent once, never retried. After a network or `5xx`
   failure the page says the outcome is unknown (`settings.delete_unknown`) and a fresh page
-  load decides account status.
+  load decides account status. Deletion does not use `createChange` or `singleFlight()`: it has no
+  re-check or retry, and cancel must see its own busy flag.
 
 #### Usage
+
+`createChange(ui, spec)` returns a function that submits one change. A `spec` is built for every
+user action, so the requested value stays in its closure and is available to retries.
+
+| `spec` field | Meaning |
+| --- | --- |
+| `feedbackId` | Feedback region of the change |
+| `lock` | `link.lockFor(category)` or the section's `singleFlight()`; also guards retries |
+| `begin()` | Optional: disable controls before sending; not called on retry |
+| `send()` | Send the change; resolves to `null` if the request was lost |
+| `accept(resp)` | Handle `2xx`; `false` means no usable data, so re-check |
+| `reject(resp)` | Handle `401`, `403`, `404`, `422` |
+| `read()` | Stored state, or `null` if it cannot be confirmed |
+| `lockUnknown()` | Disable what must stay locked while the value is unconfirmed |
+| `resolve(data, isRetry)` | Apply the read state and report it |
+
+A new setting needs its own `spec`, and every `spec` must have a `lock`: `createChange` calls it
+on submit and on retry. Use `link.lockFor(category)` for a notification category, or a
+`singleFlight()` created once in the section's `init*` function, not once per action. Give the
+setting its own feedback region; a shared one has the defect described above. Do not add section
+flags to `createChange`.
 
 - **Endpoints**: `PATCH /api/profile/locale`, `GET /api/profile/preferences`,
   `PATCH /api/profile/birthdate`, `PUT /api/profile/notifications/global`,
@@ -840,8 +901,10 @@ None: no settings, environment variables or schema changes.
 #### Troubleshooting
 
 - **Controls stuck disabled with "state unknown"**: the mutation was ambiguous and the
-  reconciliation GET also failed. Press Retry (or reload); check `GET /api/profile/preferences`
-  status in the request log.
+  reconciliation GET also failed. Press Retry (or reload); check the status of that `GET`
+  (`/api/profile/preferences`, or the list's notification settings) in the request log. If the
+  Retry button is gone, another change in the same feedback area removed it (WISHENKA-401, see
+  above): reload the page.
 - **Value reverted after an error**: expected for `401`, `403`, `404`, `422`; look for the
   WARNING events `notification_global_invalid_request`, `notification_wishlist_invalid_request`,
   `notification_wishlist_not_found`, `birthdate_invalid_request`, `locale_invalid_request`.
@@ -855,17 +918,21 @@ None: no settings, environment variables or schema changes.
   input is inside `.toggle-row`, that no rule after the switch block overrides `appearance`,
   `content` or `background` of `::before` / `::after`, and that the plain-disabled rule still
   sets only `opacity` and `cursor`. A switch stuck in the dashed pending look means
-  `aria-busy` was not cleared: the category busy counter in `settings.js` did not return to 0.
+  `aria-busy` was not cleared: the category busy counter in `createNotificationLink`
+  (`settings.js`) did not return to 0.
 
 #### Tests
 
 ```bash
 make test PYTEST_JOBS=2 PYTEST_ARGS='tests/test_personal_settings_browser.py -q'
 make test PYTEST_JOBS=2 PYTEST_ARGS='tests/test_personal_settings_observability.py -q'
+make test PYTEST_JOBS=2 PYTEST_ARGS='tests/test_settings_characterization_browser.py -q'
 ```
 
 `tests/test_personal_settings_browser.py` (real Chromium via CDP) covers states, badges,
 failures, reconciliation, locale, birthdate and deletion;
+`tests/test_settings_characterization_browser.py` (WISHENKA-300) pins messages, element states,
+retries and the exact `/api/profile/*` request order, including the shared-area defect;
 `tests/test_personal_settings_observability.py` (`caplog`) covers the log
 contract. Details: [testing.md](testing.md).
 
@@ -904,7 +971,7 @@ look. Behavior, endpoints and save logic did not change.
   and `cursor` (never `content`, `background` or `border`); the `:not()` parts keep pending and
   unknown unfaded. A checked pending switch keeps the 24 px thumb offset of `:checked::after`
   (the busy rule sets no `inset-inline-start`); an unknown one is centred at 14 px.
-- **`aria-busy`** (`settings.js`, `refreshDisabled`): one guard,
+- **`aria-busy`** (`settings.js`, `refreshDisabled` inside `createNotificationLink`): one guard,
   `if (el.matches('[data-global-category]'))`, sets `aria-busy="true"` while the category busy
   counter is above 0 and removes it otherwise. Per-list selects get no attribute. The unknown
   look is left by the same path after a failed read (`data-unknown`, no `aria-busy`).

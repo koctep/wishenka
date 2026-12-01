@@ -639,6 +639,49 @@ make test PYTEST_JOBS=2 PYTEST_ARGS='tests/test_personal_settings_browser.py -q'
 make test PYTEST_JOBS=2 PYTEST_ARGS='tests/test_personal_settings_observability.py -q'
 ```
 
+### Характеризационные тесты экрана настроек (WISHENKA-300)
+
+Устройство `settings.js`:
+[miniapp.md](miniapp.md#personal-settings-screen-wishenka-291).
+
+**`tests/test_settings_characterization_browser.py`** (112 тестов, 20 сценариев, настоящий
+Chromium, `pytestmark` с таймаутом 45 с и маркером `browser`) закрепляет поведение страницы,
+существовавшее до разделения `settings.js` по секциям: тексты и вид сообщений, состояния
+элементов, повтор, точный порядок и число запросов `/api/profile/*`. Сценарии: успех без данных,
+отказы `401/403/404/422`, перепроверка чтением, выбор сообщения о языке, повтор только читает,
+очередь внутри категории, игнорирование второго действия, подробный текст только для `422`,
+удаление аккаунта, заметка pending и `aria-busy`, объем блокировки, форма даты рождения, общие
+области сообщений, второе нажатие повтора.
+
+Управление сетью:
+
+- `_FAKE_FETCH` подменяет `window.fetch` на уже открытой странице; подмененные правила действуют
+  только на `/api/profile/*`. `_script(page, method, path, *rules)` ставит ответы в очередь для
+  пары «метод, путь»; без правила идет настоящий запрос.
+- Правила: `_real(hold=...)`, `_commit()` (запись на сервере, ответ подменен на `500`), `_rule(...)`
+  (статус и тело, `kind="network"` для обрыва, `hold` и `hold_body` для задержки ответа или тела),
+  готовые `LOST` (`500` без записи) и `UNREADABLE` (`503`). Задержку снимает `_release`.
+- Журнал запросов `[метод, путь, тело]` хранится в `sessionStorage` и читается и после
+  перезагрузки. Сама подмена перезагрузку не переживает, поэтому запросы нового документа в
+  журнал не попадают. Перезагрузку ждет `_wait_reload`.
+
+Два теста закрепляют известный дефект
+([WISHENKA-401](https://pypost.atlassian.net/browse/WISHENKA-401)):
+`test_shared_area_new_result_removes_other_retry` (новый результат убирает повтор другой
+настройки) и `test_shared_area_one_finish_clears_common_pending` (завершение одной операции
+снимает общую заметку и `aria-busy`). При исправлении дефекта их проверки нужно изменить.
+
+Модуль импортирует приватные `_api`, `_click`, `_open`, `_retry` из
+`test_personal_settings_browser.py` и `_set_user_locale` из `test_home_overview_browser.py`,
+поэтому правка их сигнатур ломает и его
+([WISHENKA-315](https://pypost.atlassian.net/browse/WISHENKA-315)). Тексты сравниваются с
+`t(key, "en")`, ожидания идут по условию. Проверено только в Chromium; настоящие сетевые сбои и
+заголовки запросов подмена `fetch` не проверяет.
+
+```bash
+make test PYTEST_JOBS=2 PYTEST_ARGS='tests/test_settings_characterization_browser.py -q'
+```
+
 ### Тесты переключателей экрана настроек (WISHENKA-307)
 
 Разметка, состояния и CSS: [miniapp.md](miniapp.md#settings-switches-wishenka-307).

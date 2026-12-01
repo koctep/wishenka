@@ -123,12 +123,25 @@
   }
 
   /**
-   * Create the settings controller bound to one page root.
+   * @typedef {{label: string, action: () => void}} FeedbackAction
+   *
+   * @typedef {object} SettingsUi
+   * @property {(key: string, fallback: string) => string} text
+   * @property {(id: string) => HTMLElement | null} byId
+   * @property {(id: string, message: string, kind: 'success' | 'error' | '',
+   *   action?: FeedbackAction | null) => void} setFeedback
+   * @property {(id: string, on: boolean, label?: string) => void} setPending
+   * @property {(id: string, same: boolean) => void} reportChecked
+   * @property {() => FeedbackAction} reloadAction
+   */
+
+  /**
+   * Create the message and localization helpers shared by all sections.
    *
    * @param {Element} page - The `.settings-page` root element.
-   * @returns {void}
+   * @returns {SettingsUi} Helpers bound to the page.
    */
-  function initController(page) {
+  function createUi(page) {
     const text = (key, fallback) => getI18n(page, key, fallback);
     const byId = (id) => document.getElementById(id);
 
@@ -138,7 +151,7 @@
      * @param {string} id - Feedback element id.
      * @param {string} message - Message text.
      * @param {'success' | 'error' | ''} kind - Visual/semantic kind.
-     * @param {{label: string, action: () => void} | null} [action] - Optional action button.
+     * @param {FeedbackAction | null} [action] - Optional action button.
      * @returns {void}
      */
     function setFeedback(id, message, kind, action = null) {
@@ -187,14 +200,153 @@
       feedback.closest('section')?.setAttribute('aria-busy', on ? 'true' : 'false');
     }
 
+    /**
+     * Report what a re-check found: the requested value is stored, or it was not saved.
+     *
+     * @param {string} id - Feedback element id.
+     * @param {boolean} same - Whether the stored value equals the requested one.
+     * @returns {void}
+     */
+    function reportChecked(id, same) {
+      setFeedback(
+        id,
+        same
+          ? text('confirmed-after-error', 'The new value was checked and is in effect.')
+          : text('not-saved-after-error', 'Not saved. The value is unchanged.'),
+        same ? 'success' : 'error'
+      );
+    }
+
     const reloadAction = () => ({
       label: text('reload', 'Reload page'),
       action: () => window.location.reload(),
     });
-    const retryAction = (fn) => ({ label: text('retry', 'Retry'), action: fn });
 
-    // ---- Notification preferences ------------------------------------------------------------
+    return { text, byId, setFeedback, setPending, reportChecked, reloadAction };
+  }
 
+  // ---- Shared change sequence ----------------------------------------------------------------
+
+  /**
+   * Runs a task under a section's concurrency rule.
+   *
+   * @typedef {(task: () => (Promise<void> | void)) => Promise<void>} Lock
+   *
+   * One user change of a setting.
+   *
+   * @typedef {object} ChangeSpec
+   * @property {string} feedbackId - Feedback region of the change.
+   * @property {Lock} lock - Used by both the submission and every retry.
+   * @property {() => void} [begin] - Disable controls before sending (not called on retry).
+   * @property {() => Promise<Response | null>} send - Send the change; null if it was lost.
+   * @property {(resp: Response) => (boolean | Promise<boolean>)} accept - Handle a 2xx response;
+   *   false means it carries no usable data and the value must be re-checked.
+   * @property {(resp: Response) => Promise<void>} reject - Handle a definite rejection.
+   * @property {() => Promise<any>} read - Stored state, or null if it cannot be confirmed.
+   * @property {() => void} lockUnknown - Lock what must stay disabled while unconfirmed.
+   * @property {(data: any, isRetry: boolean) => void} resolve - Apply and report the read state.
+   */
+
+  /**
+   * Build the common sequence: send, classify the outcome, re-check by reading, offer retry.
+   * A retry only reads; it never sends the change again.
+   *
+   * @param {SettingsUi} ui - Page helpers.
+   * @param {ChangeSpec} spec - Section-specific parts of the change.
+   * @returns {() => Promise<void>} Submit the change once.
+   */
+  function createChange(ui, spec) {
+    const id = spec.feedbackId;
+
+    async function pending(task) {
+      ui.setPending(id, true);
+      try {
+        await task();
+      } finally {
+        ui.setPending(id, false);
+      }
+    }
+
+    async function recheck(isRetry) {
+      const data = await spec.read();
+      if (!data) {
+        spec.lockUnknown();
+        ui.setFeedback(
+          id,
+          ui.text('unknown-state', 'Could not confirm the current value.'),
+          'error',
+          {
+            label: ui.text('retry', 'Retry'),
+            action: () => spec.lock(() => pending(() => recheck(true))),
+          }
+        );
+        return;
+      }
+      spec.resolve(data, isRetry);
+    }
+
+    return () =>
+      spec.lock(() => {
+        spec.begin?.();
+        ui.setFeedback(id, '', '');
+        return pending(async () => {
+          const resp = await spec.send();
+          if (resp && resp.ok) {
+            if (await spec.accept(resp)) {
+              return;
+            }
+          } else if (isDefiniteRejection(resp)) {
+            await spec.reject(resp);
+            return;
+          }
+          await recheck(false);
+        });
+      });
+  }
+
+  /**
+   * Create a lock that runs one task at a time and ignores calls made while it is busy.
+   *
+   * @returns {Lock} The lock.
+   */
+  function singleFlight() {
+    let busy = false;
+    return async (task) => {
+      if (busy) {
+        return;
+      }
+      busy = true;
+      try {
+        await task();
+      } finally {
+        busy = false;
+      }
+    };
+  }
+
+  // ---- Link between global notifications and wishlist overrides ------------------------------
+
+  /**
+   * @typedef {object} NotificationLink
+   * @property {(category: string) => Lock} lockFor
+   * @property {(category: string) => Element[]} categoryControls
+   * @property {(controls: Element[]) => void} markUnknown
+   * @property {(input: HTMLInputElement) => void} syncGlobalText
+   * @property {(input: HTMLInputElement, enabled: boolean) => void} setGlobalValue
+   * @property {(category: string, globalEnabled: boolean) => void} deriveInheritedBadges
+   * @property {(summary: object, category: string) => void} applyWishlistSummary
+   * @property {(data: object, category: string) => void} applyCategoryFromPreferences
+   */
+
+  /**
+   * Create the state shared by global toggles and wishlist overrides of one category.
+   *
+   * @param {Element} page - The `.settings-page` root element.
+   * @param {SettingsUi} ui - Page helpers.
+   * @returns {NotificationLink} Shared locking and value application.
+   */
+  function createNotificationLink(page, ui) {
+    const { text, byId } = ui;
     /** @type {Map<string, number>} */
     const busy = new Map();
     /** @type {Map<string, Promise<unknown>>} */
@@ -245,6 +397,24 @@
         next.catch(() => undefined)
       );
       return next;
+    }
+
+    /**
+     * Queue per category; the category's controls are disabled while a task runs.
+     *
+     * @param {string} category - Notification category.
+     * @returns {Lock} The category lock.
+     */
+    function lockFor(category) {
+      return (task) =>
+        exclusive(category, async () => {
+          changeBusy(category, 1);
+          try {
+            await task();
+          } finally {
+            changeBusy(category, -1);
+          }
+        });
     }
 
     function stateLabel(enabled) {
@@ -323,8 +493,33 @@
       }
     }
 
+    return {
+      lockFor,
+      categoryControls,
+      markUnknown,
+      syncGlobalText,
+      setGlobalValue,
+      deriveInheritedBadges,
+      applyWishlistSummary,
+      applyCategoryFromPreferences,
+    };
+  }
+
+  // ---- Global notifications (including birthday reminders) -----------------------------------
+
+  /**
+   * Wire the global notification toggles.
+   *
+   * @param {Element} page - The `.settings-page` root element.
+   * @param {SettingsUi} ui - Page helpers.
+   * @param {NotificationLink} link - State shared with wishlist overrides.
+   * @returns {void}
+   */
+  function initGlobalNotifications(page, ui, link) {
+    const { text, setFeedback, reportChecked } = ui;
+
     /**
-     * Run one global preference change with pending, confirmation and reconciliation.
+     * Run one global preference change.
      *
      * @param {HTMLInputElement} input - Toggle that changed.
      * @returns {Promise<void>}
@@ -333,76 +528,71 @@
       const category = input.getAttribute('data-global-category') || '';
       const feedbackId =
         input.getAttribute('data-feedback-target') || 'global-notifications-feedback';
+      // Captured now: an earlier queued change may rewrite the control before this one runs.
       const desired = input.checked;
-      syncGlobalText(input);
-      return exclusive(category, async () => {
-        changeBusy(category, 1);
-        setFeedback(feedbackId, '', '');
-        setPending(feedbackId, true);
-        try {
-          const resp = await trySend('/api/profile/notifications/global', 'PUT', {
-            settings: { [category]: desired },
-          });
-          if (resp && resp.ok) {
-            const body = await readJson(resp);
-            const saved = body && body.global_notifications && body.global_notifications[category];
-            if (typeof saved === 'boolean') {
-              setGlobalValue(input, saved);
-              deriveInheritedBadges(category, saved);
-              setFeedback(feedbackId, text('saved', 'Saved'), 'success');
-              return;
-            }
-          } else if (isDefiniteRejection(resp)) {
-            setGlobalValue(input, input.dataset.confirmed === 'true');
-            const detail = await readErrorDetail(resp, text('rejected', 'Not saved.'));
-            setFeedback(feedbackId, detail, 'error');
-            return;
-          }
-          await reconcileGlobal(category, feedbackId, desired);
-        } finally {
-          setPending(feedbackId, false);
-          changeBusy(category, -1);
-        }
-      });
-    }
+      link.syncGlobalText(input);
+      const storedValue = (data) =>
+        data && data.global_notifications && data.global_notifications[category];
 
-    /** Re-read preferences after an ambiguous outcome and report what is actually stored. */
-    async function reconcileGlobal(category, feedbackId, desired) {
-      const data = await readState('/api/profile/preferences');
-      const stored = data && data.global_notifications && data.global_notifications[category];
-      if (typeof stored !== 'boolean') {
-        markUnknown(categoryControls(category));
-        setFeedback(
-          feedbackId,
-          text('unknown-state', 'Could not confirm the current value.'),
-          'error',
-          retryAction(() => retryGlobal(category, feedbackId, desired))
-        );
-        return;
-      }
-      applyCategoryFromPreferences(data, category);
-      const same = desired === null || stored === desired;
-      setFeedback(
+      return createChange(ui, {
         feedbackId,
-        same
-          ? text('confirmed-after-error', 'The new value was checked and is in effect.')
-          : text('not-saved-after-error', 'Not saved. The value is unchanged.'),
-        same ? 'success' : 'error'
-      );
+        lock: link.lockFor(category),
+        send: () =>
+          trySend('/api/profile/notifications/global', 'PUT', {
+            settings: { [category]: desired },
+          }),
+        accept: async (resp) => {
+          const saved = storedValue(await readJson(resp));
+          if (typeof saved !== 'boolean') {
+            return false;
+          }
+          link.setGlobalValue(input, saved);
+          link.deriveInheritedBadges(category, saved);
+          setFeedback(feedbackId, text('saved', 'Saved'), 'success');
+          return true;
+        },
+        reject: async (resp) => {
+          link.setGlobalValue(input, input.dataset.confirmed === 'true');
+          const detail = await readErrorDetail(resp, text('rejected', 'Not saved.'));
+          setFeedback(feedbackId, detail, 'error');
+        },
+        read: async () => {
+          const data = await readState('/api/profile/preferences');
+          return typeof storedValue(data) === 'boolean' ? data : null;
+        },
+        lockUnknown: () => link.markUnknown(link.categoryControls(category)),
+        resolve: (data) => {
+          link.applyCategoryFromPreferences(data, category);
+          reportChecked(feedbackId, storedValue(data) === desired);
+        },
+      })();
     }
 
-    function retryGlobal(category, feedbackId, desired) {
-      return exclusive(category, async () => {
-        changeBusy(category, 1);
-        setPending(feedbackId, true);
-        try {
-          await reconcileGlobal(category, feedbackId, desired);
-        } finally {
-          setPending(feedbackId, false);
-          changeBusy(category, -1);
-        }
-      });
+    for (const input of page.querySelectorAll('input[data-global-category]')) {
+      input.dataset.confirmed = String(input.checked);
+      link.syncGlobalText(input);
     }
+    page.addEventListener('change', (evt) => {
+      const target = evt.target;
+      if (target instanceof HTMLInputElement && target.hasAttribute('data-global-category')) {
+        updateGlobalNotification(target);
+      }
+    });
+  }
+
+  // ---- Wishlist overrides --------------------------------------------------------------------
+
+  /**
+   * Wire the per-wishlist override selects.
+   *
+   * @param {Element} page - The `.settings-page` root element.
+   * @param {SettingsUi} ui - Page helpers.
+   * @param {NotificationLink} link - State shared with global toggles.
+   * @returns {void}
+   */
+  function initWishlistOverrides(page, ui, link) {
+    const { text, setFeedback, reportChecked } = ui;
+    const feedbackId = 'wishlist-notifications-feedback';
 
     /**
      * Run one per-wishlist override change.
@@ -413,77 +603,67 @@
     function updateWishlistOverride(select) {
       const wishlistId = select.getAttribute('data-wishlist-id') || '';
       const category = select.getAttribute('data-category') || '';
-      const feedbackId = 'wishlist-notifications-feedback';
+      // Captured now: an earlier queued change may rewrite the control before this one runs.
       const desired = select.value;
       const url = `/api/profile/notifications/wishlists/${wishlistId}`;
       const value = desired === 'inherit' ? null : desired === 'true';
-      return exclusive(category, async () => {
-        changeBusy(category, 1);
-        setFeedback(feedbackId, '', '');
-        setPending(feedbackId, true);
-        try {
-          const resp = await trySend(url, 'PUT', { overrides: { [category]: value } });
-          if (resp && resp.ok) {
-            const summary = await readJson(resp);
-            if (summary && summary.overrides && summary.overrides[category] !== undefined) {
-              applyWishlistSummary({ ...summary, id: wishlistId }, category);
-              setFeedback(feedbackId, text('saved', 'Saved'), 'success');
-              return;
-            }
-          } else if (isDefiniteRejection(resp)) {
-            select.value = select.dataset.confirmed || 'inherit';
-            const detail = await readErrorDetail(resp, text('rejected', 'Not saved.'));
-            setFeedback(feedbackId, detail, 'error');
-            return;
-          }
-          await reconcileOverride(select, wishlistId, category, desired);
-        } finally {
-          setPending(feedbackId, false);
-          changeBusy(category, -1);
-        }
-      });
-    }
+      const hasOverride = (summary) =>
+        Boolean(summary && summary.overrides && summary.overrides[category] !== undefined);
+      const apply = (summary) =>
+        link.applyWishlistSummary({ ...summary, id: wishlistId }, category);
 
-    async function reconcileOverride(select, wishlistId, category, desired) {
-      const feedbackId = 'wishlist-notifications-feedback';
-      const summary = await readState(`/api/profile/notifications/wishlists/${wishlistId}`);
-      if (!summary || !summary.overrides || summary.overrides[category] === undefined) {
-        markUnknown([select]);
-        setFeedback(
-          feedbackId,
-          text('unknown-state', 'Could not confirm the current value.'),
-          'error',
-          retryAction(() => retryOverride(select, wishlistId, category, desired))
-        );
-        return;
-      }
-      applyWishlistSummary({ ...summary, id: wishlistId }, category);
-      delete select.dataset.unknown;
-      const same = select.dataset.confirmed === desired;
-      setFeedback(
+      return createChange(ui, {
         feedbackId,
-        same
-          ? text('confirmed-after-error', 'The new value was checked and is in effect.')
-          : text('not-saved-after-error', 'Not saved. The value is unchanged.'),
-        same ? 'success' : 'error'
-      );
+        lock: link.lockFor(category),
+        send: () => trySend(url, 'PUT', { overrides: { [category]: value } }),
+        accept: async (resp) => {
+          const summary = await readJson(resp);
+          if (!hasOverride(summary)) {
+            return false;
+          }
+          apply(summary);
+          setFeedback(feedbackId, text('saved', 'Saved'), 'success');
+          return true;
+        },
+        reject: async (resp) => {
+          select.value = select.dataset.confirmed || 'inherit';
+          const detail = await readErrorDetail(resp, text('rejected', 'Not saved.'));
+          setFeedback(feedbackId, detail, 'error');
+        },
+        read: async () => {
+          const summary = await readState(url);
+          return hasOverride(summary) ? summary : null;
+        },
+        lockUnknown: () => link.markUnknown([select]),
+        resolve: (summary) => {
+          apply(summary);
+          delete select.dataset.unknown;
+          reportChecked(feedbackId, select.dataset.confirmed === desired);
+        },
+      })();
     }
 
-    function retryOverride(select, wishlistId, category, desired) {
-      return exclusive(category, async () => {
-        changeBusy(category, 1);
-        setPending('wishlist-notifications-feedback', true);
-        try {
-          await reconcileOverride(select, wishlistId, category, desired);
-        } finally {
-          setPending('wishlist-notifications-feedback', false);
-          changeBusy(category, -1);
-        }
-      });
+    for (const select of page.querySelectorAll('select[data-wishlist-override]')) {
+      select.dataset.confirmed = select.value;
     }
+    page.addEventListener('change', (evt) => {
+      const target = evt.target;
+      if (target instanceof HTMLSelectElement && target.hasAttribute('data-wishlist-override')) {
+        updateWishlistOverride(target);
+      }
+    });
+  }
 
-    // ---- Birthdate ---------------------------------------------------------------------------
+  // ---- Birthdate -----------------------------------------------------------------------------
 
+  /**
+   * Wire the birthdate form and its clear button.
+   *
+   * @param {SettingsUi} ui - Page helpers.
+   * @returns {void}
+   */
+  function initBirthdate(ui) {
+    const { text, byId, setFeedback, reportChecked } = ui;
     const dayInput = /** @type {HTMLInputElement | null} */ (byId('birth-day'));
     const monthInput = /** @type {HTMLInputElement | null} */ (byId('birth-month'));
     const yearInput = /** @type {HTMLInputElement | null} */ (byId('birth-year'));
@@ -491,7 +671,7 @@
       document.querySelector('#birthdate-form button[type="submit"]')
     );
     const clearBirthBtn = /** @type {HTMLButtonElement | null} */ (byId('birthdate-clear-btn'));
-    let birthdateBusy = false;
+    const lock = singleFlight();
 
     function setBirthdateDisabled(disabled) {
       for (const btn of [saveBirthBtn, clearBirthBtn]) {
@@ -546,73 +726,41 @@
      * @param {Record<string, unknown>} desired - Request payload (`{clear: true}` or date).
      * @returns {Promise<void>}
      */
-    async function sendBirthdate(desired) {
-      if (birthdateBusy) {
-        return;
-      }
-      birthdateBusy = true;
-      setBirthdateDisabled(true);
-      setFeedback('birthdate-feedback', '', '');
-      setPending('birthdate-feedback', true);
-      try {
-        const resp = await trySend('/api/profile/birthdate', 'PATCH', desired);
-        if (resp && resp.ok) {
+    function sendBirthdate(desired) {
+      return createChange(ui, {
+        feedbackId: 'birthdate-feedback',
+        lock,
+        begin: () => setBirthdateDisabled(true),
+        send: () => trySend('/api/profile/birthdate', 'PATCH', desired),
+        accept: async (resp) => {
           const date = await readJson(resp);
-          if (date && typeof date === 'object' && 'day' in date) {
-            applyBirthdate(date, Boolean(desired.clear));
-            setFeedback('birthdate-feedback', text('saved', 'Saved'), 'success');
-            setBirthdateDisabled(false);
-            return;
+          if (!date || typeof date !== 'object' || !('day' in date)) {
+            return false;
           }
-        } else if (isDefiniteRejection(resp)) {
+          applyBirthdate(date, Boolean(desired.clear));
+          setFeedback('birthdate-feedback', text('saved', 'Saved'), 'success');
+          setBirthdateDisabled(false);
+          return true;
+        },
+        reject: async (resp) => {
           // Show the localized fallback at once, then upgrade to the server's detail.
           const fallback = text('invalid-birthdate', 'Invalid birthdate');
           setFeedback('birthdate-feedback', fallback, 'error');
           setBirthdateDisabled(false);
           setFeedback('birthdate-feedback', await readErrorDetail(resp, fallback), 'error');
-          return;
-        }
-        await reconcileBirthdate(desired);
-      } finally {
-        setPending('birthdate-feedback', false);
-        birthdateBusy = false;
-      }
-    }
-
-    async function reconcileBirthdate(desired) {
-      const data = await readState('/api/profile/preferences');
-      if (!data || !data.birthdate) {
-        setBirthdateDisabled(true);
-        setFeedback(
-          'birthdate-feedback',
-          text('unknown-state', 'Could not confirm the current value.'),
-          'error',
-          retryAction(async () => {
-            if (birthdateBusy) {
-              return;
-            }
-            birthdateBusy = true;
-            setPending('birthdate-feedback', true);
-            try {
-              await reconcileBirthdate(desired);
-            } finally {
-              setPending('birthdate-feedback', false);
-              birthdateBusy = false;
-            }
-          })
-        );
-        return;
-      }
-      const same = sameBirthdate(data.birthdate, desired);
-      applyBirthdate(data.birthdate, same);
-      setBirthdateDisabled(false);
-      setFeedback(
-        'birthdate-feedback',
-        same
-          ? text('confirmed-after-error', 'The new value was checked and is in effect.')
-          : text('not-saved-after-error', 'Not saved. The value is unchanged.'),
-        same ? 'success' : 'error'
-      );
+        },
+        read: async () => {
+          const data = await readState('/api/profile/preferences');
+          return data && data.birthdate ? data.birthdate : null;
+        },
+        lockUnknown: () => setBirthdateDisabled(true),
+        resolve: (stored) => {
+          const same = sameBirthdate(stored, desired);
+          applyBirthdate(stored, same);
+          setBirthdateDisabled(false);
+          reportChecked('birthdate-feedback', same);
+        },
+      })();
     }
 
     function submitBirthdate(evt) {
@@ -628,11 +776,31 @@
       });
     }
 
-    // ---- Locale ------------------------------------------------------------------------------
+    const birthdateForm = byId('birthdate-form');
+    if (birthdateForm) {
+      birthdateForm.addEventListener('submit', submitBirthdate);
+    }
+    if (clearBirthBtn) {
+      clearBirthBtn.addEventListener('click', () => {
+        sendBirthdate({ clear: true });
+      });
+    }
+  }
 
+  // ---- Locale --------------------------------------------------------------------------------
+
+  /**
+   * Wire the language buttons.
+   *
+   * @param {Element} page - The `.settings-page` root element.
+   * @param {SettingsUi} ui - Page helpers.
+   * @returns {void}
+   */
+  function initLocale(page, ui) {
+    const { text, setFeedback, reportChecked, reloadAction } = ui;
     const localeButtons = Array.from(page.querySelectorAll('.locale-option'));
     const pageLocale = document.documentElement.lang;
-    let localeBusy = false;
+    const lock = singleFlight();
 
     function setLocaleDisabled(disabled) {
       for (const btn of localeButtons) {
@@ -648,91 +816,88 @@
       }
     }
 
-    /** Re-read the stored locale; reload when it differs and a reload was requested. */
-    async function reconcileLocale(target, reloadOnChange) {
-      const data = await readState('/api/profile/preferences');
-      if (!data || !data.locale) {
-        setLocaleDisabled(true);
-        setFeedback(
-          'locale-feedback',
-          text('unknown-state', 'Could not confirm the current value.'),
-          'error',
-          retryAction(() => runLocaleReconcile(target, true))
-        );
-        return;
-      }
-      if (reloadOnChange && data.locale !== pageLocale) {
+    /**
+     * Report the stored locale. A retry reloads when it differs from the page; the first
+     * re-check only offers a reload.
+     *
+     * @param {string} stored - Locale read from the server.
+     * @param {string} target - Requested locale.
+     * @param {boolean} isRetry - Whether the person asked for this re-check.
+     * @returns {void}
+     */
+    function resolveLocale(stored, target, isRetry) {
+      if (isRetry && stored !== pageLocale) {
         window.location.reload();
         return;
       }
       setLocaleDisabled(false);
-      showPressedLocale(data.locale);
-      if (data.locale !== pageLocale) {
+      showPressedLocale(stored);
+      if (stored !== pageLocale) {
         setFeedback(
           'locale-feedback',
           text('locale-reload-needed', 'Reload the page to apply the language.'),
           'success',
           reloadAction()
         );
+      } else if (stored === target) {
+        const message = text('refreshed', 'The current value was checked.');
+        setFeedback('locale-feedback', message, 'success');
       } else {
-        const same = data.locale === target;
-        setFeedback(
-          'locale-feedback',
-          same
-            ? text('refreshed', 'The current value was checked.')
-            : text('not-saved-after-error', 'Not saved. The value is unchanged.'),
-          same ? 'success' : 'error'
-        );
+        reportChecked('locale-feedback', false);
       }
     }
 
-    async function runLocaleReconcile(target, reloadOnChange) {
-      if (localeBusy) {
-        return;
-      }
-      localeBusy = true;
-      setPending('locale-feedback', true);
-      try {
-        await reconcileLocale(target, reloadOnChange);
-      } finally {
-        setPending('locale-feedback', false);
-        localeBusy = false;
-      }
-    }
-
-    async function changeLocale(target) {
-      if (localeBusy) {
-        return;
-      }
-      localeBusy = true;
-      setLocaleDisabled(true);
-      setFeedback('locale-feedback', '', '');
-      setPending('locale-feedback', true);
-      try {
-        const resp = await trySend(
-          page.querySelector('[data-locale-endpoint]')?.getAttribute('data-locale-endpoint') ||
-            '/api/profile/locale',
-          'PATCH',
-          { locale: target }
-        );
-        if (resp && resp.ok) {
+    function changeLocale(target) {
+      return createChange(ui, {
+        feedbackId: 'locale-feedback',
+        lock,
+        begin: () => setLocaleDisabled(true),
+        send: () =>
+          trySend(
+            page.querySelector('[data-locale-endpoint]')?.getAttribute('data-locale-endpoint') ||
+              '/api/profile/locale',
+            'PATCH',
+            { locale: target }
+          ),
+        // Any success applies the language by reloading; the body is not needed.
+        accept: () => {
           window.location.reload();
-          return;
-        }
-        if (isDefiniteRejection(resp)) {
+          return true;
+        },
+        reject: async (resp) => {
           setLocaleDisabled(false);
           const detail = await readErrorDetail(resp, text('locale-error', 'Not saved.'));
           setFeedback('locale-feedback', detail, 'error');
-          return;
-        }
-        await reconcileLocale(target, false);
-      } finally {
-        setPending('locale-feedback', false);
-        localeBusy = false;
-      }
+        },
+        read: async () => {
+          const data = await readState('/api/profile/preferences');
+          return data && data.locale ? data.locale : null;
+        },
+        lockUnknown: () => setLocaleDisabled(true),
+        resolve: (stored, isRetry) => resolveLocale(stored, target, isRetry),
+      })();
     }
 
-    // ---- Account deletion --------------------------------------------------------------------
+    for (const btn of localeButtons) {
+      btn.addEventListener('click', () => {
+        const target = btn.getAttribute('data-locale');
+        if (target) {
+          changeLocale(target);
+        }
+      });
+    }
+  }
+
+  // ---- Account deletion ----------------------------------------------------------------------
+
+  /**
+   * Wire the account deletion flow. It never retries or re-checks automatically.
+   *
+   * @param {SettingsUi} ui - Page helpers.
+   * @returns {void}
+   */
+  function initDeletion(ui) {
+    const { text, byId, setFeedback, setPending, reloadAction } = ui;
 
     const startDeleteBtn = /** @type {HTMLButtonElement | null} */ (
       byId('delete-account-start-btn')
@@ -848,32 +1013,6 @@
       }
     }
 
-    // ---- Wiring ------------------------------------------------------------------------------
-
-    for (const input of page.querySelectorAll('input[data-global-category]')) {
-      input.dataset.confirmed = String(input.checked);
-      syncGlobalText(input);
-    }
-    for (const select of page.querySelectorAll('select[data-wishlist-override]')) {
-      select.dataset.confirmed = select.value;
-    }
-    const birthdateForm = byId('birthdate-form');
-    if (birthdateForm) {
-      birthdateForm.addEventListener('submit', submitBirthdate);
-    }
-    if (clearBirthBtn) {
-      clearBirthBtn.addEventListener('click', () => {
-        sendBirthdate({ clear: true });
-      });
-    }
-    for (const btn of localeButtons) {
-      btn.addEventListener('click', () => {
-        const target = btn.getAttribute('data-locale');
-        if (target) {
-          changeLocale(target);
-        }
-      });
-    }
     if (startDeleteBtn) {
       startDeleteBtn.addEventListener('click', openDeletionPreview);
     }
@@ -883,17 +1022,22 @@
     if (cancelDeleteBtn) {
       cancelDeleteBtn.addEventListener('click', cancelDeletionPreview);
     }
-    page.addEventListener('change', (evt) => {
-      const target = evt.target;
-      if (target instanceof HTMLInputElement && target.hasAttribute('data-global-category')) {
-        updateGlobalNotification(target);
-      } else if (
-        target instanceof HTMLSelectElement &&
-        target.hasAttribute('data-wishlist-override')
-      ) {
-        updateWishlistOverride(target);
-      }
-    });
+  }
+
+  /**
+   * Create the settings controller bound to one page root.
+   *
+   * @param {Element} page - The `.settings-page` root element.
+   * @returns {void}
+   */
+  function initController(page) {
+    const ui = createUi(page);
+    const link = createNotificationLink(page, ui);
+    initGlobalNotifications(page, ui, link);
+    initWishlistOverrides(page, ui, link);
+    initBirthdate(ui);
+    initLocale(page, ui);
+    initDeletion(ui);
   }
 
   /**
