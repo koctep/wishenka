@@ -26,6 +26,7 @@ from wishenka.config import (
     SUPPORTED_SSRF_SCHEMES,
     Settings,
 )
+from wishenka.items.dialer import race_connect
 from wishenka.items.exceptions import InvalidUrlSchemeError, SSRFBlockedError, SSRFError
 from wishenka.items.parser import extract_domain
 
@@ -689,48 +690,67 @@ class SSRFSafeNetworkBackend(httpcore.AsyncNetworkBackend):
             )
 
         unique_ips = list(dict.fromkeys(ips))
-        last_exc: Exception | None = None
-        for ip in unique_ips:
-            try:
-                return await self._inner.connect_tcp(
-                    host=ip,
-                    port=port,
-                    timeout=timeout,
-                    local_address=local_address,
-                    socket_options=socket_options,
-                )
-            except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
-                last_exc = exc
-                logger.debug(
-                    "Pinned TCP connect failed for %s (%s:%d): %s",
-                    clean_host,
-                    ip,
-                    port,
-                    exc,
-                    extra={
-                        "event": "ssrf_pinned_connect_failed",
-                        "host": clean_host,
-                        "ip": ip,
-                        "port": port,
-                        "error": str(exc),
-                    },
-                )
+        # A one-shot iterable must reach every attempt.
+        options = None if socket_options is None else list(socket_options)
 
-        assert last_exc is not None
+        async def dial(ip: str) -> httpcore.AsyncNetworkStream:
+            return await self._inner.connect_tcp(
+                host=ip,
+                port=port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=options,
+            )
+
+        def log_failure(ip: str, error: str) -> None:
+            logger.debug(
+                "Pinned TCP connect failed for %s (%s:%d): %s",
+                clean_host,
+                ip,
+                port,
+                error,
+                extra={
+                    "event": "ssrf_pinned_connect_failed",
+                    "host": clean_host,
+                    "ip": ip,
+                    "port": port,
+                    "error": error,
+                },
+            )
+
+        outcome = await race_connect(unique_ips, dial, budget=timeout, on_failure=log_failure)
+        if outcome.stream is not None:
+            return outcome.stream
+
+        if outcome.fatal_error is not None:
+            error = str(outcome.fatal_error)
+        elif outcome.budget_exhausted:
+            error = "connect budget exhausted"
+        else:
+            error = str(outcome.last_error)
         logger.warning(
             "All %d pinned IP connection attempts failed for '%s:%d': %s",
-            len(unique_ips),
+            outcome.attempted_count,
             clean_host,
             port,
-            last_exc,
+            error,
             extra={
                 "event": "ssrf_all_pinned_connects_failed",
                 "host": clean_host,
                 "port": port,
-                "attempted_count": len(unique_ips),
-                "error": str(last_exc),
+                "attempted_count": outcome.attempted_count,
+                "error": error,
+                **({"budget_exhausted": True} if outcome.budget_exhausted else {}),
             },
         )
+        if outcome.fatal_error is not None:
+            raise outcome.fatal_error
+        if outcome.budget_exhausted:
+            raise httpcore.ConnectTimeout(
+                f"Connect budget exhausted for '{clean_host}:{port}'"
+            ) from outcome.last_error
+        last_exc = outcome.last_error
+        assert last_exc is not None
         if isinstance(last_exc, (httpcore.ConnectError, httpcore.ConnectTimeout)):
             raise last_exc
         raise httpcore.ConnectError(str(last_exc)) from last_exc
