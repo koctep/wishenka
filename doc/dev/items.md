@@ -13,7 +13,7 @@ The `wishenka.items` package and its integration with `wishenka.wishlists` imple
                                                    v
 +----------------------------------------------------------------------------------------------------+
 |                          UniversalInputClassifier.classify(raw_text)                               |
-|   - Output: InputClassificationResult (input_type, normalized_url, residual_text)                  |
+|   - Output: InputClassificationResult (input_type, normalized_url, residual_text, url_truncated)   |
 +----------------------------------------------------------------------------------------------------+
                                                    |
                      +-----------------------------+-----------------------------+
@@ -86,11 +86,11 @@ The `wishenka.items` package and its integration with `wishenka.wishlists` imple
    - Extensible marketplace protocol [`MarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L83) with built-in rules for major Russian e-commerce platforms: **Ozon**, **Wildberries**, **Yandex Market**, **Avito**, and **Megamarket**.
    - Resolves canonical store names and platform aliases (e.g. `wb.ru` $\rightarrow$ `Wildberries`, `m.avito.ru` $\rightarrow$ `Авито`).
 3. **Server-Side Request Forgery (SSRF) Defense**:
-   - Multi-layered defense-in-depth driven by an immutable [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L45-L72) resolved from [`Settings`](file:///home/src/wishenka/config.py#L68-L205) (`WISHENKA_SSRF_*` environment variables / `.env`), preventing outbound calls to internal infrastructure, local loops, cloud metadata services, and unroutable addresses:
+   - Multi-layered defense-in-depth driven by an immutable [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L46-L74) resolved from [`Settings`](file:///home/src/wishenka/config.py#L68-L205) (`WISHENKA_SSRF_*` environment variables / `.env`), preventing outbound calls to internal infrastructure, local loops, cloud metadata services, and unroutable addresses:
      - Scheme allowlist: defaults to `http` and `https`, configurable via `ssrf_allowed_schemes` (`WISHENKA_SSRF_ALLOWED_SCHEMES`) within `SUPPORTED_SSRF_SCHEMES = {"http", "https"}`; `file://`, `gopher://`, `ftp://`, etc. fail fast on startup or are rejected before network I/O.
      - IP boundary enforcement: unconditionally blocks IPv4/IPv6 private ranges (RFC 1918), loopbacks (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), cloud metadata endpoints (`169.254.169.254`), CGNAT (`100.64.0.0/10`), multicast, broadcast, reserved/unspecified addresses, and IPv6-mapped IPv4 representations (`::ffff:127.0.0.1`), plus configurable CIDR blocks via `ssrf_forbidden_cidrs` (`WISHENKA_SSRF_FORBIDDEN_CIDRS`, 20 default CIDRs).
-     - Non-blocking asynchronous DNS resolution via `asyncio.get_running_loop().getaddrinfo` with validation across all returned IP addresses, backed by a bounded in-memory TTL/LRU DNS cache ([`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L298-L361), default 60s TTL / 512 entries) that re-validates cached IPs against the caller's active `forbidden_networks` on every hit, and per-event-loop single-flight coalescing keyed by normalized `(host, port)` and active CIDR networks (`WISHENKA-94`, `WISHENKA-93`).
-     - Custom transport [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L819-L995) and [`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L624-L748) that inspect every outbound request and every intermediate redirect hop under the active `SSRFPolicy` (`_active_policy_var`), pin validated IPs in a task-scoped `ContextVar` (`_pinned_ips_var`), redact URL userinfo credentials before logging ([`redact_url_credentials`](file:///home/src/wishenka/items/ssrf.py#L108-L116)), and connect directly to the pinned IP without re-querying DNS (eliminating DNS rebinding TOCTOU).
+     - Non-blocking asynchronous DNS resolution via `asyncio.get_running_loop().getaddrinfo` with validation across all returned IP addresses, backed by a bounded in-memory TTL/LRU DNS cache ([`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L308-L371), default 60s TTL / 512 entries) that re-validates cached IPs against the caller's active `forbidden_networks` on every hit, and per-event-loop single-flight coalescing keyed by normalized `(host, port)` and active CIDR networks (`WISHENKA-94`, `WISHENKA-93`).
+     - Custom transport [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L829-L1004) and [`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L634-L758) that inspect every outbound request and every intermediate redirect hop under the active `SSRFPolicy` (`_active_policy_var`), pin validated IPs in a task-scoped `ContextVar` (`_pinned_ips_var`), redact URL userinfo credentials before logging ([`redact_url_credentials`](file:///home/src/wishenka/items/ssrf.py#L109-L117)), and connect directly to the pinned IP without re-querying DNS (eliminating DNS rebinding TOCTOU).
 4. **DoS & Payload Size Limiting (Configurable, 2 MB Default Ceiling)**:
    - Enforces a configurable response size ceiling (`ssrf_max_response_bytes` / `WISHENKA_SSRF_MAX_RESPONSE_BYTES`, defaulting to 2 MB / `2,097,152` bytes, or per-service `max_bytes` override) on all upstream responses:
      - Fast-fail early rejection on `Content-Length > self.max_bytes` before downloading response bytes.
@@ -104,7 +104,7 @@ The `wishenka.items` package and its integration with `wishenka.wishlists` imple
    - Normalizes currency symbols (`₽`, `руб`, `₸`, `Br`, `$`, `€`, `£`, `¥`) to standard ISO 4217 uppercase codes.
 6. **Anti-Bot & Threat Graceful Fallback**:
    - Zero-crash degradation on SSRF blocks, oversized payloads, anti-bot gates (Cloudflare Turnstile, Qrator, DDoS-GUARD, WAF signatures, Russian marketplace anti-bot screens such as Yandex SmartCaptcha, Avito IP firewall, Ozon/Wildberries/Megamarket browser verification pages, HTTP 403 Forbidden, HTTP 429 Too Many Requests, HTTP 503 Service Unavailable), and network timeouts (4.0s total, 2.0s connect).
-   - Rather than returning 500 server errors, emits a valid fallback [`ItemPreviewDTO`](file:///home/src/wishenka/items/schemas.py#L11-L24) populated with the cleaned URL, recognized store name, and extracted residual title for seamless manual entry (never leaking anti-bot challenge `<title>` text such as `"Почти готово..."` or `"Доступ ограничен: проблема с IP"` into the wish title).
+   - Rather than returning 500 server errors, emits a valid fallback [`ItemPreviewDTO`](file:///home/src/wishenka/items/schemas.py#L11-L24) populated with the sanitized URL, recognized store name, and extracted residual title for seamless manual entry (a link that cannot be cleaned safely has no URL or store name, see `invalid_url`) (never leaking anti-bot challenge `<title>` text such as `"Почти готово..."` or `"Доступ ограничен: проблема с IP"` into the wish title).
 7. **Piece Accounting & Multi-Quantity Invariants**:
    - Desired quantity boundary: $1 \le \text{desired} \le 1000$.
    - Occupied units are the sum of reservation `quantity` in `ACTIVE` or `PURCHASED`. The free remainder a promise may take is $\max(0, \text{requested} - \text{received} - \text{occupied})$.
@@ -138,7 +138,7 @@ The `wishenka.items` package and its integration with `wishenka.wishlists` imple
 
 The items subsystem consists of eleven core architectural building blocks:
 
-### 1. [`UniversalInputClassifier`](file:///home/src/wishenka/items/classifier.py#L24-L105)
+### 1. [`UniversalInputClassifier`](file:///home/src/wishenka/items/classifier.py#L52-L140)
 
 Located in [`wishenka/items/classifier.py`](file:///home/src/wishenka/items/classifier.py).
 
@@ -146,6 +146,19 @@ Responsible for pure string classification and URL normalization without perform
 - Regex pattern [`EXPLICIT_URL_REGEX`](file:///home/src/wishenka/items/classifier.py#L15) detects `https?://` schemes.
 - Regex pattern [`DOMAIN_URL_REGEX`](file:///home/src/wishenka/items/classifier.py#L18-L21) matches popular e-commerce TLDs (`.ru`, `.com`, `.org`, `.net`, `.by`, `.kz`, `.io`, `.me`, `.app`, `.store`, `.shop`, `.market`, `.su`) and prepends `https://`.
 - Strips matched URL substrings and consolidates surrounding whitespace into `residual_text`.
+- Sets `url_truncated=True` when an explicit link was cut inside its credentials, because
+  `EXPLICIT_URL_REGEX` stops at spaces, quotes and angle brackets. Then `residual_text` is `None`
+  (it would hold the rest of the username or password, so any text before the link is dropped
+  too), and the `input_classified` event logs `url_domain=None`. `normalized_url` still holds the
+  cut start (for example `https://user:pa`): do not display, log or store it.
+- The truncation rule is a heuristic and applies only when the matched part has no `/`, `?` or
+  `#` after `//`. It fires when either condition holds for the text right after the match:
+  - a quote or angle bracket starts a run without spaces, `/`, `?` or `#` that reaches `@`;
+  - the matched network part contains `:`, is not a `host:port` form (`HOST_PORT_REGEX`), and
+    `@` follows before any `/`, `?` or `#`.
+- [`extract_domain(url)`](file:///home/src/wishenka/items/parser.py#L349) returns only the host:
+  no userinfo, port, IPv6 brackets or leading `www.`, in lower case. It returns `None` for an
+  empty, hostless or malformed link, including an invalid port.
 
 ### 2. Marketplace Rule Registry, External Config & URL Normalization (`wishenka.items.marketplaces`, `wishenka.items.rules_config`)
 
@@ -183,9 +196,12 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - Maintains an immutable [`MarketplaceRulesSnapshot`](file:///home/src/wishenka/items/rules_config.py#L180-L188) (`tracking_prefixes`, `tracking_keys: frozenset[str]`, `tracking_value_rules`, `rules`, `source`) for lock-free reader access (`get_snapshot()`), while serializing writes under `threading.Lock`.
     - `configure(path)` loads initial rules (or resets to defaults when `path` is `None`/blank). `reload_if_changed()` compares `(st_mtime_ns, st_size, st_ino)` via `os.stat` (skipping unchanged files and repeated failed stat signatures), and `reload()` forces a reload.
     - Fault tolerance: on `OSError`, `yaml.YAMLError`, `json.JSONDecodeError`, `ValueError`, or `ValidationError`, preserves the last valid `MarketplaceRulesSnapshot` (or built-in defaults on initial load failure) and logs `marketplace_rules_load_failed` / `marketplace_rules_reload_failed`.
-- **Registry [`MarketplaceRegistry`](file:///home/src/wishenka/items/marketplaces.py#L205-L276)**:
+- **Registry [`MarketplaceRegistry`](file:///home/src/wishenka/items/marketplaces.py#L205-L281)**:
   - Facade over `_default_manager` providing `get_manager()`, `configure(path)`, `reload()`, `reload_if_changed()`, `reset_to_defaults()`, `register(rule)` (appends in-process extra rules preserved across snapshot reloads), `get_rule(url_or_domain)`, `clean_url(url)`, and `derive_store_name(url_or_domain)`.
   - Logs `marketplace_rule_matched` (at `DEBUG`) upon successful rule dispatch.
+  - When `extract_domain` returns `None`, `get_rule` treats the string as a bare domain only if it
+    contains neither `://` nor `@`; otherwise there is no rule. A raw link, which may carry
+    credentials, is never used as a domain.
 
 ### 3. SSRF Protection Suite (`wishenka.items.ssrf`)
 
@@ -194,30 +210,32 @@ Located in [`wishenka/items/ssrf.py`](file:///home/src/wishenka/items/ssrf.py) (
 Provides policy resolution from application settings, credential redaction, non-blocking IP validation, cached hostname resolution with policy-aware single-flight coalescing, and HTTPX transport-level request interception:
 
 - **Backward-Compatible Default Constants** (derived from [`wishenka/config.py`](file:///home/src/wishenka/config.py#L11-L35)):
-  - [`MAX_RESPONSE_BYTES`](file:///home/src/wishenka/items/ssrf.py#L34) `= DEFAULT_SSRF_MAX_RESPONSE_BYTES` (`2 * 1024 * 1024` / 2 MB).
-  - [`ALLOWED_SCHEMES`](file:///home/src/wishenka/items/ssrf.py#L35) `= frozenset(DEFAULT_SSRF_ALLOWED_SCHEMES)` (`frozenset({"http", "https"})`).
+  - [`MAX_RESPONSE_BYTES`](file:///home/src/wishenka/items/ssrf.py#L36) `= DEFAULT_SSRF_MAX_RESPONSE_BYTES` (`2 * 1024 * 1024` / 2 MB).
+  - [`ALLOWED_SCHEMES`](file:///home/src/wishenka/items/ssrf.py#L37) `= frozenset(DEFAULT_SSRF_ALLOWED_SCHEMES)` (`frozenset({"http", "https"})`).
   - `DEFAULT_DNS_CACHE_TTL_SECONDS = 60.0` (60 seconds).
   - `DEFAULT_DNS_CACHE_CAPACITY = 512` (512 normalized `(host, port)` entries).
-  - [`FORBIDDEN_NETWORKS`](file:///home/src/wishenka/items/ssrf.py#L39-L41): tuple of 20 default `ipaddress` CIDR networks parsed from `DEFAULT_SSRF_FORBIDDEN_CIDRS` covering private RFC 1918, CGNAT (`100.64.0.0/10`), loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), cloud metadata (`169.254.169.254`), multicast (`224.0.0.0/4`, `ff00::/8`), broadcast (`255.255.255.255/32`), and IPv6 ULA (`fc00::/7`).
-- **[`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L45-L72), [`get_default_ssrf_policy()`](file:///home/src/wishenka/items/ssrf.py#L182-L197), [`resolve_ssrf_policy()`](file:///home/src/wishenka/items/ssrf.py#L213-L228), and [`_active_policy_var`](file:///home/src/wishenka/items/ssrf.py#L76-L79)**:
+  - [`FORBIDDEN_NETWORKS`](file:///home/src/wishenka/items/ssrf.py#L40-L43): tuple of 20 default `ipaddress` CIDR networks parsed from `DEFAULT_SSRF_FORBIDDEN_CIDRS` covering private RFC 1918, CGNAT (`100.64.0.0/10`), loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), cloud metadata (`169.254.169.254`), multicast (`224.0.0.0/4`, `ff00::/8`), broadcast (`255.255.255.255/32`), and IPv6 ULA (`fc00::/7`).
+- **[`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L46-L74), [`get_default_ssrf_policy()`](file:///home/src/wishenka/items/ssrf.py#L192-L207), [`resolve_ssrf_policy()`](file:///home/src/wishenka/items/ssrf.py#L223-L238), and [`_active_policy_var`](file:///home/src/wishenka/items/ssrf.py#L77-L81)**:
   - `SSRFPolicy` is an immutable (`frozen=True, slots=True`) dataclass holding `max_response_bytes`, `allowed_schemes: frozenset[str]`, and `forbidden_networks: tuple[IPNetwork, ...]`. `__post_init__` enforces `max_response_bytes >= 1`, non-empty `allowed_schemes`, and `allowed_schemes.issubset(SUPPORTED_SSRF_SCHEMES)`.
   - `SSRFPolicy.from_settings(settings=None)` compiles a `Settings` instance (defaulting to `Settings()`) into a new `SSRFPolicy` on each call, pre-parsing `ssrf_forbidden_cidrs` into `IPNetwork` tuples and normalizing `ssrf_allowed_schemes` into a `frozenset[str]`.
   - `get_default_ssrf_policy()` computes a lightweight env/`.env` snapshot key (`_current_ssrf_env_signature()`) over `WISHENKA_SSRF_MAX_RESPONSE_BYTES`, `WISHENKA_SSRF_ALLOWED_SCHEMES`, `WISHENKA_SSRF_FORBIDDEN_CIDRS`, and `(cwd, .env mtime_ns, .env size)`. Matching snapshots return the cached `SSRFPolicy` without re-parsing `.env`; changes instantiate `Settings()`, refresh `_default_policy_cache`, and emit `ssrf_policy_loaded` (`DEBUG`). Invalid env/`.env` values raise `pydantic.ValidationError` fail-fast without poisoning the cache.
-  - `_active_policy_var` (`ContextVar[SSRFPolicy | None]`) and [`_use_ssrf_policy(policy)`](file:///home/src/wishenka/items/ssrf.py#L201-L210) propagate an active policy across `await` boundaries (including HTTPX request hooks and 2-argument `resolve_and_validate_host(host, port)` calls) without altering existing call signatures or breaking monkeypatched test stubs.
+  - `_active_policy_var` (`ContextVar[SSRFPolicy | None]`) and [`_use_ssrf_policy(policy)`](file:///home/src/wishenka/items/ssrf.py#L211-L221) propagate an active policy across `await` boundaries (including HTTPX request hooks and 2-argument `resolve_and_validate_host(host, port)` calls) without altering existing call signatures or breaking monkeypatched test stubs.
   - `resolve_ssrf_policy(*, settings=None, policy=None)` enforces mutual exclusion between `settings` and `policy` (`ValueError`), resolving in order: explicit `policy` -> `SSRFPolicy.from_settings(settings)` -> `_active_policy_var.get()` -> `get_default_ssrf_policy()`.
-- **[`redact_url_credentials(url)`](file:///home/src/wishenka/items/ssrf.py#L107-L115)**:
-  - Strips `username` and `password` userinfo via `httpx.URL(url).copy_with(username="", password="")` (returning `"[invalid-url]"` on malformed URLs) before any SSRF, payload-size, or preview warning logs write a URL, and before `ItemPreviewService.fetch_preview` derives `url_domain` or `store_name`.
-- [`is_ip_safe(ip, *, forbidden_networks=None)`](file:///home/src/wishenka/items/ssrf.py#L270-L282):
+- **[`redact_url_credentials(url)`](file:///home/src/wishenka/items/ssrf.py#L109-L117)**:
+  - Strips `username` and `password` userinfo via `httpx.URL(url).copy_with(username="", password="")` (returning `"[invalid-url]"` on malformed URLs) before SSRF and payload-size warning logs write a URL. The result may be a placeholder or hostless, so do not show or store it; use `sanitize_link` for that.
+- **[`sanitize_link(url)`](file:///home/src/wishenka/items/ssrf.py#L120-L126)**:
+  - Returns the redacted link, or `None` if the result has no host according to `extract_domain` (this rejects `"[invalid-url]"` and hostless results). `ItemPreviewService.fetch_preview` and `UrlMetadataService.fetch_and_extract` use it. It checks one link, not free text, and does not remove secrets from paths or query strings.
+- [`is_ip_safe(ip, *, forbidden_networks=None)`](file:///home/src/wishenka/items/ssrf.py#L280-L292):
   - Accepts `str`, `ipaddress.IPv4Address`, or `ipaddress.IPv6Address` and resolves `active_networks` from explicit `forbidden_networks` if given, otherwise from `resolve_ssrf_policy().forbidden_networks` (`_active_policy_var` or `get_default_ssrf_policy()`).
   - Checks membership in `active_networks`, recursively unwraps IPv6-mapped IPv4 addresses (e.g. `::ffff:93.184.216.34` or `::ffff:127.0.0.1`) passing the same `active_networks`, and **unconditionally** enforces baseline `ipaddress` safety checks (`not ip.is_global`, `ip.is_private`, `ip.is_loopback`, `ip.is_link_local`, `ip.is_multicast`, `ip.is_reserved`, `ip.is_unspecified`) regardless of `ssrf_forbidden_cidrs` (so even an empty `ssrf_forbidden_cidrs=()` / `'[]'` never permits internal, loopback, CGNAT, or metadata addresses).
-- [`DNSCacheEntry`](file:///home/src/wishenka/items/ssrf.py#L286-L290), [`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L298-L361), and [`clear_dns_cache()`](file:///home/src/wishenka/items/ssrf.py#L371-L373) (`WISHENKA-94`):
+- [`DNSCacheEntry`](file:///home/src/wishenka/items/ssrf.py#L296-L301), [`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L308-L371), and [`clear_dns_cache()`](file:///home/src/wishenka/items/ssrf.py#L381-L383) (`WISHENKA-94`):
   - `DNSCacheEntry(ips: tuple[str, ...], expires_at: float)` is an immutable (`frozen=True, slots=True`) dataclass storing SSRF-validated IP strings and a `time.monotonic()` expiration timestamp.
   - `DNSCache(capacity=DEFAULT_DNS_CACHE_CAPACITY, ttl=DEFAULT_DNS_CACHE_TTL_SECONDS)` is a bounded in-memory TTL and LRU cache backed by `OrderedDict[tuple[str, int], DNSCacheEntry]`.
   - Keys are normalized via `_normalize_dns_key(host, port)` to `(host.strip("[]").lower().rstrip("."), port)`.
   - `get(host, port)` checks whether an entry exists and `expires_at > time.monotonic()`. Expired entries are lazily removed (emitting `dns_cache_expired` at `DEBUG`); valid hits refresh LRU ordering via `move_to_end` and return a fresh `list(entry.ips)` copy so caller mutations cannot corrupt cached state.
   - `put(host, port, ips)` stores non-empty validated IP tuples when `capacity > 0` and `ttl > 0`, refreshes LRU position, and evicts the least-recently-used entries (`popitem(last=False)`) when `len(_entries) > capacity` (emitting `dns_cache_evicted` at `DEBUG`).
   - `clear_dns_cache()` resets the process-local `_dns_cache` singleton (invoked automatically before and after every pytest test by the `autouse` `_clear_dns_cache` fixture in [`tests/conftest.py`](file:///home/src/tests/conftest.py)).
-- [`resolve_and_validate_host(host, port=80, *, forbidden_networks=None)`](file:///home/src/wishenka/items/ssrf.py#L473-L614) & Policy-Isolated Single-Flight Coalescing (`_in_flight_resolutions`):
+- [`resolve_and_validate_host(host, port=80, *, forbidden_networks=None)`](file:///home/src/wishenka/items/ssrf.py#L483-L624) & Policy-Isolated Single-Flight Coalescing (`_in_flight_resolutions`):
   - Resolves `active_networks` from explicit `forbidden_networks` or the active `SSRFPolicy` (`_active_policy_var` / `get_default_ssrf_policy()`).
   - If `host` is a direct IP literal, validates it directly against `active_networks` and baseline safety checks without touching `_dns_cache`.
   - For domain names, checks `_dns_cache.get(clean_host, port)` first; on hit, **re-validates every cached IP** against `active_networks` before logging `dns_cache_hit` (`DEBUG`, with `forbidden_cidr_count`) and returning. If a cached IP violates a stricter active policy's `forbidden_networks`, logs `ssrf_blocked` (`WARNING`, `cache_revalidation=True`, `forbidden_cidr_count`) and raises [`SSRFBlockedError`](file:///home/src/wishenka/items/exceptions.py#L26) without evicting the shared `_dns_cache` entry for other callers.
@@ -226,9 +244,9 @@ Provides policy resolution from application settings, credential redaction, non-
     - Otherwise, the leader coroutine logs `dns_cache_miss` (`DEBUG`), registers a new `Future`, calls `_resolve_and_validate_uncached(host, clean_host, port, active_networks)` (`await loop.getaddrinfo(clean_host, port, proto=socket.IPPROTO_TCP)`), and verifies that **all** resolved IP addresses pass `_is_ip_safe_for_networks(ip_obj, active_networks)`. If any resolved address is restricted, immediately raises [`SSRFBlockedError`](file:///home/src/wishenka/items/exceptions.py#L26).
   - **No Negative Caching**: `SSRFBlockedError`, `socket.gaierror`, `OSError`, and empty resolution results (`[]`) are **never** stored in `_dns_cache`. Only non-empty IP lists where every address passed validation are cached.
   - Covered by [`tests/test_dns_cache.py`](file:///home/src/tests/test_dns_cache.py) and [`tests/test_ssrf_configurable_settings.py`](file:///home/src/tests/test_ssrf_configurable_settings.py).
-- [`_pinned_ips_var`](file:///home/src/wishenka/items/ssrf.py#L617-L620):
+- [`_pinned_ips_var`](file:///home/src/wishenka/items/ssrf.py#L627-L630):
   - `ContextVar[dict[tuple[str, int], list[str]] | None]` that isolates validated IP lists per async task keyed by `(clean_host, port)` across concurrent requests.
-- [`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L624-L748):
+- [`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L634-L758):
   - Subclass of `httpcore.AsyncNetworkBackend` wrapping the connection pool's inner network backend and holding an optional pinned `policy: SSRFPolicy | None`.
   - `connect_tcp`: reads pinned IPs for `(host.strip("[]"), port)` from `_pinned_ips_var`; on pinned-cache miss, resolves `active_policy = resolve_ssrf_policy(policy=self._policy)`, logs `ssrf_pinned_cache_miss` (`DEBUG` with `policy_source` `"pinned"`/`"ambient"` and `forbidden_cidr_count`), and calls `resolve_and_validate_host(clean_host, port)` inside `with _use_ssrf_policy(active_policy):`. Deduplicates IPs and tries each numeric IP sequentially via `self._inner.connect_tcp(host=ip, ...)` without ever passing the raw hostname to the underlying socket backend. Raises `httpcore.ConnectError` if the validated IP list is empty or all pinned attempts fail.
   - Offline backend regression tests in `tests/test_ssrf_dns_rebinding.py` check that failed DNS
@@ -242,7 +260,7 @@ Provides policy resolution from application settings, credential redaction, non-
     ```
   - `connect_unix_socket`: blocks Unix domain socket connections with `SSRFBlockedError(..., reason="uds")`.
   - `sleep`: delegates to `self._inner.sleep`.
-- [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L819-L995):
+- [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L829-L1004):
   - Subclass of `httpx.AsyncBaseTransport` (not `httpx.AsyncHTTPTransport`) that composes `httpcore.AsyncConnectionPool` via public constructor parameters (`ssl_context` from `httpx.create_ssl_context`, `max_connections`, `max_keepalive_connections`, `keepalive_expiry`, `http1`, `http2`, `local_address`, `retries`, `socket_options`, and `network_backend=SSRFSafeNetworkBackend(...)`).
   - Accepts optional keyword-only `policy: SSRFPolicy | None = None`, `settings: Settings | None = None` (mutually exclusive; specifying either pins `self._policy` and emits `ssrf_policy_configured` at `DEBUG`, whereas zero-arg construction validates ambient `get_default_ssrf_policy()` at init if `_active_policy_var` is unset so invalid `WISHENKA_SSRF_*` env vars fail fast while keeping `self._policy = None`), and `inner_backend: httpcore.AsyncNetworkBackend | None = None` (defaulting to `httpcore.AnyIOBackend()`).
   - Fails closed (`RuntimeError` and `WARNING` log `ssrf_transport_rejected` with `reason="proxy"` or `"uds"`) if `proxy` or `uds` is passed as non-`None`. Exposes a read-only `network_backend` property returning the installed `SSRFSafeNetworkBackend`.
@@ -252,17 +270,17 @@ Provides policy resolution from application settings, credential redaction, non-
   - Implements `aclose()` to close `self._pool.aclose()` and emit `ssrf_transport_closed` at `DEBUG`.
   - Covered by [`tests/test_ssrf_supported_integration.py`](file:///home/src/tests/test_ssrf_supported_integration.py), [`tests/test_ssrf_dns_rebinding.py`](file:///home/src/tests/test_ssrf_dns_rebinding.py), and [`tests/test_ssrf_configurable_settings.py`](file:///home/src/tests/test_ssrf_configurable_settings.py) (public API composition, pinned-IP connection, redirect-hop pinning, Host/TLS SNI preservation, IPv6 pinning, multi-IP failover, concurrent `ContextVar` isolation, defense-in-depth fallback, configurable schemes/CIDRs, `aclose()` lifecycle, and UDS/proxy blocking).
 
-### 4. Safe HTML Fetcher [`UrlMetadataService`](file:///home/src/wishenka/items/fetcher.py#L279-L518)
+### 4. Safe HTML Fetcher [`UrlMetadataService`](file:///home/src/wishenka/items/fetcher.py#L280-L522)
 
 Located in [`wishenka/items/fetcher.py`](file:///home/src/wishenka/items/fetcher.py).
 
 Dedicated network service responsible for pulling HTML bodies under strict security constraints:
 - Accepts optional `max_bytes: int | None = None`, `timeout: httpx.Timeout = DEFAULT_TIMEOUT` (`4.0s` total, `2.0s` connect), and keyword-only `settings: Settings | None = None` or `policy: SSRFPolicy | None = None` (plus `DEFAULT_HEADERS` for storefront compatibility).
 - Resolves `base_policy = resolve_ssrf_policy(settings=settings, policy=policy)`; when `max_bytes` is explicitly supplied, rejects `bool` or values `< 1` (`ValueError`) and applies `dataclasses.replace(base_policy, max_response_bytes=max_bytes)`, storing `self.policy` and `self.max_bytes = effective_policy.max_response_bytes` (emitting `ssrf_policy_configured` at `DEBUG` when `settings`, `policy`, or `max_bytes` is supplied).
-- **URL & Hook Helpers ([`validate_url`](file:///home/src/wishenka/items/fetcher.py#L69-L98), [`_validate_request`](file:///home/src/wishenka/items/fetcher.py#L101-L109), [`safe_direct_route`](file:///home/src/wishenka/items/fetcher.py#L217-L231))**:
+- **URL & Hook Helpers ([`validate_url`](file:///home/src/wishenka/items/fetcher.py#L70-L99), [`_validate_request`](file:///home/src/wishenka/items/fetcher.py#L102-L110), [`safe_direct_route`](file:///home/src/wishenka/items/fetcher.py#L218-L232))**:
   - `validate_url(url, *, policy=None, settings=None)` resolves `active_policy = resolve_ssrf_policy(settings=settings, policy=policy)`, rejects URL userinfo credentials (`log_ssrf_credentials_blocked`, `SSRFBlockedError(..., reason="credentials")`), validates the scheme against `active_policy.allowed_schemes` (`log_ssrf_invalid_scheme`, `InvalidUrlSchemeError`), and runs `resolve_and_validate_host(parsed.host, port)` inside `with _use_ssrf_policy(active_policy):`.
   - `_validate_request(request)` strips `cookie`, blocks `authorization` headers (`log_ssrf_credentials_blocked`, `reason="credentials"`), and delegates to `await validate_url(str(request.url))` (preserving the 1-arg HTTPX request hook / `wishenka.items.cassettes` contract while inheriting `_active_policy_var` from `_fetch_html`).
-  - `safe_direct_route(*, limits=None, settings=None, policy=None)` constructs a [`PreviewRoute`](file:///home/src/wishenka/items/fetcher.py#L179-L185) wrapping `SSRFSafeTransport` with forwarded `limits`, `settings`, and `policy`.
+  - `safe_direct_route(*, limits=None, settings=None, policy=None)` constructs a [`PreviewRoute`](file:///home/src/wishenka/items/fetcher.py#L180-L185) wrapping `SSRFSafeTransport` with forwarded `limits`, `settings`, and `policy`.
 - **Internal `_fetch_html(url, client=None, routes=None)`**:
   - Rejects URL userinfo credentials (`reason="credentials"`) and validates URL scheme against `self.policy.allowed_schemes` (`InvalidUrlSchemeError`).
   - Rejects an opaque `client`, even when `routes` are also supplied, before DNS or dispatch. Use `PreviewTransportConfig` instead; the caller retains ownership of supplied routes.
@@ -277,7 +295,7 @@ Dedicated network service responsible for pulling HTML bodies under strict secur
     compatibility path uses the same decoder.
 - **Safe Fallback Wrapper `fetch_and_extract(url, client=None, routes=None)`**:
   - High-level interface that calls `_fetch_html` and feeds the result to `HtmlMetadataExtractor.extract`.
-  - Catches network, security, and parsing exceptions, logging a credential-redacted `fetch_and_extract_fallback` warning and returning a safe fallback [`ExtractedMetadata`](file:///home/src/wishenka/items/models.py#L34-L46) populated with `store_name=derive_store_name(url)`.
+  - Catches network, security, and parsing exceptions, logging a `fetch_and_extract_fallback` warning and returning a safe fallback [`ExtractedMetadata`](file:///home/src/wishenka/items/models.py#L34-L46). The log and `store_name` use `sanitize_link(url)`, never the original link; an empty store name becomes `None`. If the link cannot be cleaned, `store_name` is `None`, `url` is logged as `[invalid-url]`, and `error` holds only the exception class name, because the exception text may quote part of a password.
   - Explicitly re-raises [`CassetteError`](file:///home/src/wishenka/items/exceptions.py#L71) (including [`CassetteMissError`](file:///home/src/wishenka/items/exceptions.py#L75)) before the generic exception handler so missing cassette interactions fail closed during offline test replay.
 
 #### Explicit preview routes
@@ -332,7 +350,7 @@ precedence over a conflicting legacy meta declaration. Users can correct preview
 policy is fixed in code and has no environment settings. Offline coverage for both fetch paths
 and ambiguous or malformed inputs is in `tests/test_encoding_nested_graph.py`.
 
-### 5. Cascading HTML Metadata Extractor [`HtmlMetadataExtractor`](file:///home/src/wishenka/items/parser.py#L419-L868)
+### 5. Cascading HTML Metadata Extractor [`HtmlMetadataExtractor`](file:///home/src/wishenka/items/parser.py#L420-L869)
 
 Located in [`wishenka/items/parser.py`](file:///home/src/wishenka/items/parser.py).
 
@@ -359,7 +377,7 @@ Parses HTML documents using `BeautifulSoup4` with a multi-level fallback cascade
     legacy whole-unit helper and truncates the fraction. The preview uses the decimal helper.
   - `extract_currency` recognizes supported codes and inline labels; `normalize_currency`
     resolves the currency or falls back to `RUB`. See the pricing notes below.
-  - [`derive_store_name`](file:///home/src/wishenka/items/parser.py#L362-L390): Resolves store name via priority: OpenGraph `og:site_name` $\rightarrow$ brand $\rightarrow$ [`MarketplaceRegistry.derive_store_name`](file:///home/src/wishenka/items/marketplaces.py#L271) (configured/registered rules take precedence over static fallbacks) $\rightarrow$ `KNOWN_STORES` domain map $\rightarrow$ clean domain.
+  - [`derive_store_name`](file:///home/src/wishenka/items/parser.py#L363-L391): Resolves store name via priority: OpenGraph `og:site_name` $\rightarrow$ brand $\rightarrow$ [`MarketplaceRegistry.derive_store_name`](file:///home/src/wishenka/items/marketplaces.py#L276) (configured/registered rules take precedence over static fallbacks) $\rightarrow$ `KNOWN_STORES` domain map $\rightarrow$ clean domain.
 
 #### International prices and currency
 
@@ -475,7 +493,7 @@ list or object width:
     discovery-local memoization, and `DEBUG` telemetry without raw payload leaks. Run with
     `.venv/bin/pytest tests/test_jsonld_traversal_bounds.py`.
 
-### 6. Link Preview Orchestrator & Graceful Fallback [`ItemPreviewService`](file:///home/src/wishenka/items/service.py#L67-L508)
+### 6. Link Preview Orchestrator & Graceful Fallback [`ItemPreviewService`](file:///home/src/wishenka/items/service.py#L67-L532)
 
 Located in [`wishenka/items/service.py`](file:///home/src/wishenka/items/service.py).
 
@@ -490,7 +508,13 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
   - [`wishenka.bot.__main__.run()`](file:///home/src/wishenka/bot/__main__.py#L63-L103) passes [`ItemPreviewService(settings=settings)`](file:///home/src/wishenka/bot/__main__.py#L85) into bot `Dependencies`.
 - Invokes `UniversalInputClassifier.classify(raw_input)`:
   - For `PLAIN_TEXT`, returns manual entry preview immediately without network activity.
-  - For `EXPLICIT_URL`, `IMPLICIT_URL`, and `COMPOSITE_SHARE`, sanitizes the target link via `clean_url`, strips any URL userinfo via [`redact_url_credentials`](file:///home/src/wishenka/items/ssrf.py#L107-L115) before deriving `url_domain`/`store_name` and writing warning logs, and dispatches safe preview fetching.
+  - For `EXPLICIT_URL`, `IMPLICIT_URL`, and `COMPOSITE_SHARE`, first rejects a link that is `url_truncated` or for which [`sanitize_link`](file:///home/src/wishenka/items/ssrf.py#L120-L126) returns `None` (see *Rejected links* below).
+  - Otherwise cleans tracking parameters with `clean_url` and applies `sanitize_link` to the result. Every `ItemPreviewDTO.url`, including success, comes from that sanitized link, as do the initial `url_domain` and `store_name`. The fetch and the cache key keep the original link, so a link with credentials is still blocked (`ssrf_blocked`).
+  - After a response (success, anti-bot, HTTP error or metadata parsing failure), `url_domain` and `store_name` are derived from the host of the final response URL after redirects, falling back to the values from the sanitized link. On success, `extracted.store_name` from the page takes priority.
+- **Rejected links (`fallback_reason="invalid_url"`)**:
+  - Returned before `clean_url`, the cache and any network access: `url=None`, `store_name=None`, `is_fallback=True`, and `title=classification.residual_text` (`None` for a truncated link).
+  - Logs `item_preview_invalid_url` (`WARNING`) without the link, domain, residual text or exception text.
+  - Applies to any uncleanable link, with or without credentials (for example `https://host:abc/x`).
 - **Anti-Bot Challenge & WAF Detection**:
   - Inspects upstream HTTP status codes: HTTP 403 Forbidden, HTTP 429 Too Many Requests, and HTTP 503 Service Unavailable.
   - Scans HTML bodies (including `200 OK` responses) against [`CHALLENGE_SIGNATURES`](file:///home/src/wishenka/items/service.py#L40-L64):
@@ -505,7 +529,8 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
   - Upstream timeout (>4.0s): `fallback_reason="timeout"`.
   - Web cassette testbench errors ([`CassetteError`](file:///home/src/wishenka/items/exceptions.py#L71) / [`CassetteMissError`](file:///home/src/wishenka/items/exceptions.py#L75)): explicitly re-raised (`except CassetteError: raise`) so unrecorded requests in offline `REPLAY` mode fail immediately instead of being masked as `fallback_reason="http_error"`.
   - Other network / HTTP errors: `fallback_reason="http_error"`.
-- Prevents unhandled 500 errors and ensures Telegram Mini App users always retain access to a functional manual wish entry form with extracted residual title and clean URL.
+  - A truncated or uncleanable link never reaches these handlers: `fallback_reason="invalid_url"` (see *Rejected links* above).
+- Prevents unhandled 500 errors and ensures Telegram Mini App users always retain access to a functional manual wish entry form, with the residual title and sanitized URL when available.
 
 #### Pooled requests and preview cache
 
@@ -537,25 +562,36 @@ authentication challenges, and restrictive cache directives disqualify the chain
 accounts for origin age and expiry headers. Concurrent misses can still perform duplicate fetches.
 
 Every cache hit revalidates the original and redirect destinations (`cached.urls`) via
-[`validate_url`](file:///home/src/wishenka/items/fetcher.py#L69-L98) inside
+[`validate_url`](file:///home/src/wishenka/items/fetcher.py#L70-L99) inside
 `with _use_ssrf_policy(self.policy):` against the service's active DNS, CIDR, and scheme rules. If
 revalidation fails (for example, a cached `http://` entry under an `https`-only policy or a host
 whose IP enters `ssrf_forbidden_cidrs`), the entry is evicted from `self.cache.entries`,
 `preview_cache_revalidation_evicted` is logged (`DEBUG`), and the request degrades gracefully to
 `fallback_reason="ssrf_blocked"`. Outbound requests reject URL credentials and do not retain or
 send cookies; opaque clients and unapproved proxy transports are rejected before dispatch. DNS
-resolutions performed by [`resolve_and_validate_host`](file:///home/src/wishenka/items/ssrf.py#L473-L614)
-are cached in-memory via [`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L298-L361)
+resolutions performed by [`resolve_and_validate_host`](file:///home/src/wishenka/items/ssrf.py#L483-L624)
+are cached in-memory via [`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L308-L371)
 (`DEFAULT_DNS_CACHE_TTL_SECONDS = 60.0`, `DEFAULT_DNS_CACHE_CAPACITY = 512`) with per-event-loop
 single-flight coalescing ([WISHENKA-94](https://pypost.atlassian.net/browse/WISHENKA-94)) and
 cache-hit CIDR revalidation, while outbound connections via
-[`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L819-L995) and
-[`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L624-L748) pin validated IP
+[`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L829-L1004) and
+[`SSRFSafeNetworkBackend`](file:///home/src/wishenka/items/ssrf.py#L634-L758) pin validated IP
 addresses per request and redirect hop to prevent DNS rebinding (TOCTOU;
 [WISHENKA-92](https://pypost.atlassian.net/browse/WISHENKA-92)). Both route selection and
 connection-layer IP pinning use supported public APIs (`httpx.AsyncBaseTransport` and
 `httpcore.AsyncConnectionPool(network_backend=...)`, implemented in
 [WISHENKA-284](https://pypost.atlassian.net/browse/WISHENKA-284)).
+
+[`tests/test_url_credentials_domain.py`](file:///home/src/tests/test_url_credentials_domain.py)
+(`pytestmark = pytest.mark.timeout(30)`) covers host-only domain parsing, truncation detection and
+its ordinary-text cases, store names, the `invalid_url` rejection, sanitized preview URLs, log
+redaction, the bot draft and details form titles, and the quick add refusal. It uses fake markers
+and forbids DNS. It does not assert the known credential limits listed under
+*Privacy & Data Protection Guarantees*.
+
+```bash
+make test PYTEST_JOBS=0 PYTEST_ARGS='tests/test_url_credentials_domain.py'
+```
 
 #### Supported HTTPX / `httpcore` Dependency Matrix and Pre-Deployment Verification
 
@@ -759,6 +795,12 @@ Provides server-rendered HTML views and HTMX partials mounted at `/web/wishlists
   - If `UniversalInputClassifier.classify(raw_input)` returns `InputType.PLAIN_TEXT`, returns an empty `200 OK` body without network calls.
   - For URLs, calls `ItemPreviewService.fetch_preview(raw_input)` and renders product thumbnail, store badge (`preview.store_name`), cleaned title, price/currency, hidden `<input>` fields (`link`, `price`, `currency`, `image_url`, `store_name`, `title`), and a dismiss button (`✕`).
   - When `preview.is_fallback` is true (or `preview.title` is missing), renders a graceful fallback state preserving the sanitized URL and store badge while providing an inline text input for manual title entry.
+  - For `invalid_url`, `preview.url` is `None`, so the card has no hidden `link` field and no store badge.
+- **Quick add title fallback ([`quick_add_item`](file:///home/src/wishenka/web/routes/items_ui.py))**:
+  - A submitted `title` is used as typed. If it is empty, the whole `raw_input` becomes the title, **except** when `classify(raw_input).url_truncated` is true.
+  - In that case the request is refused with the existing empty-title response: `400`, localized `web.item.empty_title` in `#list-notice`, `ui_item_quick_add_validation_error` with `reason="empty_title"`. Nothing is stored and the typed text stays in the quick-add input.
+  - A typed title is saved as before; without a submitted `link` field, the item has no link.
+  - The raw-input fallback is otherwise unchanged and can still save credentials ([WISHENKA-397](https://pypost.atlassian.net/browse/WISHENKA-397)).
 - **HTMX Out-of-Band (`hx-swap-oob`) DOM Updates ([`partials/item_oob_resets.html`](file:///home/src/wishenka/web/templates/partials/item_oob_resets.html))**:
   - Centralized in [`_render_item_oob_resets`](file:///home/src/wishenka/web/routes/items_ui.py#L209) (`wishenka/web/routes/items_ui.py`), which renders `partials/item_oob_resets.html` with boolean/ID flags (`clear_preview`, `reset_quick_add`, `delete_empty_placeholder`, `close_modal`, `delete_card_id`) instead of hardcoded HTML literals in Python routes.
   - Upon item creation in [`quick_add_item`](file:///home/src/wishenka/web/routes/items_ui.py#L499) (`POST /web/wishlists/{wishlist_id}/items/quick`) or [`submit_new_item`](file:///home/src/wishenka/web/routes/items_ui.py#L734) (`POST /web/wishlists/{wishlist_id}/items/new`), `_render_created_item_response` returns `201 Created` containing the rendered [`partials/item_card.html`](file:///home/src/wishenka/web/templates/partials/item_card.html) alongside four OOB swap fragments from `_render_item_oob_resets`:
@@ -787,7 +829,7 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
   - `CassetteMode.REPLAY` (`"replay"`, default): offline playback; a missing interaction logs
     `cassette_miss` and raises `CassetteMissError`. It does not seed the shared DNS cache. The
     CLI `--verify` uses a private fixture-only preview fetcher, so verification needs no DNS.
-  - `CassetteMode.RECORD` (`"record"`): Replays existing interactions on hit; on miss, dispatches the request through `inner_transport` (defaulting to [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L819-L995)), sanitizes the interaction, appends it to the cassette, and saves the YAML file.
+  - `CassetteMode.RECORD` (`"record"`): Replays existing interactions on hit; on miss, dispatches the request through `inner_transport` (defaulting to [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L829-L1004)), sanitizes the interaction, appends it to the cassette, and saves the YAML file.
   - `CassetteMode.REFRESH` (`"refresh"`): Always fetches fresh responses through `inner_transport`, sanitizes request and response data, replaces matching interactions in the cassette, and saves the YAML file.
   - Mode resolution checks the explicit `mode` parameter first and falls back to the `WISHENKA_CASSETTE_MODE` environment variable (defaulting to `"replay"`).
 - **Data Models & VCR YAML Schema**:
@@ -887,7 +929,7 @@ WishlistError
 | --- | --- | --- |
 | [`InputType`](file:///home/src/wishenka/items/models.py#L7-L13) | `wishenka.items.models` | Enum: `plain_text`, `explicit_url`, `implicit_url`, `composite_share`. |
 | [`ItemPriority`](file:///home/src/wishenka/items/models.py#L16-L21) | `wishenka.items.models` | Enum: `low`, `medium`, `high`. |
-| [`InputClassificationResult`](file:///home/src/wishenka/items/models.py#L24-L31) | `wishenka.items.models` | Result dataclass with `input_type`, `normalized_url`, `residual_text`, `raw_input`. |
+| [`InputClassificationResult`](file:///home/src/wishenka/items/models.py#L40-L49) | `wishenka.items.models` | Result dataclass with `input_type`, `normalized_url`, `residual_text`, `raw_input`, `url_truncated` (default `False`). |
 | [`ExtractedMetadata`](file:///home/src/wishenka/items/models.py#L34-L46) | `wishenka.items.models` | Raw parsed fields: `title`, `description`, `image_url`, `price`, `currency`, `store_name`, `store_icon_url`, `raw_html_title`. |
 | [`ItemPreviewDTO`](file:///home/src/wishenka/items/schemas.py#L11-L24) | `wishenka.items.schemas` | Pydantic DTO for client preview rendering, including `is_fallback` and `fallback_reason`. |
 | [`MarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L83-L97) | `wishenka.items.marketplaces` | Runtime-checkable Protocol for marketplace URL cleaning and store resolution. |
@@ -1029,7 +1071,7 @@ restore responses include an OOB swap of `#archived-items-section`. Events: `ui_
 
 ### 1. Classifying User Inputs
 
-Use [`UniversalInputClassifier.classify`](file:///home/src/wishenka/items/classifier.py#L27-L105) to parse raw user text into structured input types:
+Use [`UniversalInputClassifier.classify`](file:///home/src/wishenka/items/classifier.py#L56-L140) to parse raw user text into structured input types:
 
 ```python
 from wishenka.items.classifier import UniversalInputClassifier
@@ -1053,6 +1095,17 @@ result = UniversalInputClassifier.classify(
 assert result.input_type == InputType.COMPOSITE_SHARE
 assert result.normalized_url == "https://market.yandex.ru/product/998877"
 assert result.residual_text == "Глянь какую кружку нашел синяя"
+
+# Case D: link cut inside its credentials
+result = UniversalInputClassifier.classify("https://user:pa ss@shop.example.com/item")
+assert result.url_truncated is True
+assert result.residual_text is None
+
+# Use sanitize_link before showing or storing a single link
+from wishenka.items.ssrf import sanitize_link
+
+assert sanitize_link("https://user:secret@example.com/item") == "https://example.com/item"
+assert sanitize_link("https://user:secret@/item") is None
 ```
 
 ### 2. Marketplace URL Sanitization & Rule Matching
@@ -1088,7 +1141,7 @@ MarketplaceRegistry.reset_to_defaults()
 
 ### 3. Generating Link Previews with SSRF & Anti-Bot Fallback
 
-Instantiate [`ItemPreviewService(...)`](file:///home/src/wishenka/items/service.py#L70-L79) (optionally passing `settings=Settings(...)` or `policy=SSRFPolicy(...)` at initialization rather than on `fetch_preview`/`.preview(...)`), then call [`ItemPreviewService.fetch_preview`](file:///home/src/wishenka/items/service.py#L113-L500) (or alias [`.preview(...)`](file:///home/src/wishenka/items/service.py#L103-L111)):
+Instantiate [`ItemPreviewService(...)`](file:///home/src/wishenka/items/service.py#L70-L79) (optionally passing `settings=Settings(...)` or `policy=SSRFPolicy(...)` at initialization rather than on `fetch_preview`/`.preview(...)`), then call [`ItemPreviewService.fetch_preview`](file:///home/src/wishenka/items/service.py#L113-L524) (or alias [`.preview(...)`](file:///home/src/wishenka/items/service.py#L103-L111)):
 
 ```python
 from wishenka.config import Settings
@@ -1123,7 +1176,7 @@ assert ssrf_preview.fallback_reason == "ssrf_blocked"
 
 ### 4. Cascading Metadata Parsing with JSON-LD `@graph` and `AggregateOffer`
 
-Use [`HtmlMetadataExtractor.extract`](file:///home/src/wishenka/items/parser.py#L423-L630):
+Use [`HtmlMetadataExtractor.extract`](file:///home/src/wishenka/items/parser.py#L424-L631):
 
 ```python
 from wishenka.items.parser import HtmlMetadataExtractor
@@ -1168,7 +1221,7 @@ assert metadata.store_name == "Ozon"
 
 ### 5. Direct HTML Fetching with SSRF and Size Bounds
 
-Use [`UrlMetadataService`](file:///home/src/wishenka/items/fetcher.py#L279-L518) and [`validate_url`](file:///home/src/wishenka/items/fetcher.py#L69-L98) for lower-level safe fetching:
+Use [`UrlMetadataService`](file:///home/src/wishenka/items/fetcher.py#L280-L522) and [`validate_url`](file:///home/src/wishenka/items/fetcher.py#L70-L99) for lower-level safe fetching:
 
 ```python
 from wishenka.config import Settings
@@ -1194,7 +1247,7 @@ except ResponseBodyTooLargeError as exc:
 
 ### 6. Direct IP, Hostname Validation, Policy Resolution, and DNS Cache Management
 
-Use [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L45-L72), [`get_default_ssrf_policy`](file:///home/src/wishenka/items/ssrf.py#L182-L197), [`resolve_ssrf_policy`](file:///home/src/wishenka/items/ssrf.py#L213-L228), [`redact_url_credentials`](file:///home/src/wishenka/items/ssrf.py#L107-L115), [`is_ip_safe`](file:///home/src/wishenka/items/ssrf.py#L270-L282), [`resolve_and_validate_host`](file:///home/src/wishenka/items/ssrf.py#L473-L614), [`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L298-L361), and [`clear_dns_cache`](file:///home/src/wishenka/items/ssrf.py#L371-L373):
+Use [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L46-L74), [`get_default_ssrf_policy`](file:///home/src/wishenka/items/ssrf.py#L192-L207), [`resolve_ssrf_policy`](file:///home/src/wishenka/items/ssrf.py#L223-L238), [`redact_url_credentials`](file:///home/src/wishenka/items/ssrf.py#L109-L117), [`is_ip_safe`](file:///home/src/wishenka/items/ssrf.py#L280-L292), [`resolve_and_validate_host`](file:///home/src/wishenka/items/ssrf.py#L483-L624), [`DNSCache`](file:///home/src/wishenka/items/ssrf.py#L308-L371), and [`clear_dns_cache`](file:///home/src/wishenka/items/ssrf.py#L381-L383):
 
 ```python
 import ipaddress
@@ -1542,7 +1595,7 @@ Configurable SSRF defaults and validation live in [`wishenka/config.py`](file://
   - `ssrf_max_response_bytes` (`WISHENKA_SSRF_MAX_RESPONSE_BYTES`): `int = Field(default=DEFAULT_SSRF_MAX_RESPONSE_BYTES, ge=1)`. Pre-validator `_validate_ssrf_max_response_bytes` rejects `bool` and `float` before Pydantic `int` parsing, failing fast with `pydantic.ValidationError` on `0`, negative values, blanks, or non-integer strings.
   - `ssrf_allowed_schemes` (`WISHENKA_SSRF_ALLOWED_SCHEMES`): `Annotated[tuple[str, ...], NoDecode] = DEFAULT_SSRF_ALLOWED_SCHEMES`. Suppressing `pydantic-settings` auto-JSON decoding with `NoDecode` allows [`_parse_env_string_tuple`](file:///home/src/wishenka/config.py#L38-L65) to accept **both** JSON arrays (`'["https"]'`) and comma-separated strings (`'https'`, `'http, https'`), as well as Python string iterables. Validator [`_validate_ssrf_allowed_schemes`](file:///home/src/wishenka/config.py#L143-L163) rejects blank strings, empty comma segments (e.g. `"http, "`), internal whitespace, `"/"`, `":"`, non-strings, empty sequences (`()` / `'[]'`), and schemes outside `SUPPORTED_SSRF_SCHEMES = frozenset({"http", "https"})`, normalizing to lowercase and deduplicating in order.
   - `ssrf_forbidden_cidrs` (`WISHENKA_SSRF_FORBIDDEN_CIDRS`): `Annotated[tuple[str, ...], NoDecode] = DEFAULT_SSRF_FORBIDDEN_CIDRS`. Accepts **both** JSON arrays (`'["93.184.216.0/24"]'`) and comma-separated strings (`'93.184.216.0/24, 2001:db8::/32'`), plus Python string iterables. Validator [`_validate_ssrf_forbidden_cidrs`](file:///home/src/wishenka/config.py#L165-L183) rejects blank strings (`""`, `"   "`), empty comma segments (`"10.0.0.0/8, "`), entries containing whitespace, non-strings, and invalid CIDR syntax (`ipaddress.ip_network(item, strict=False)`), canonicalizing via `str(network)` and deduplicating in order. Empty sequences (`()` / `'[]'`) are accepted and represent zero additional configured CIDRs; baseline IP safety invariants in `is_ip_safe` remain unconditional.
-- **Propagation**: `Settings` compiles to [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L45-L72) and flows through [`create_app`](file:///home/src/wishenka/web/app.py#L185-L193), [`preview_item_input`](file:///home/src/wishenka/web/routes/items_ui.py#L479-L481) fallback, [`wishenka.bot.__main__.run()`](file:///home/src/wishenka/bot/__main__.py#L85), [`safe_direct_route`](file:///home/src/wishenka/items/fetcher.py#L217-L231), [`validate_url`](file:///home/src/wishenka/items/fetcher.py#L69-L98), [`UrlMetadataService`](file:///home/src/wishenka/items/fetcher.py#L279-L518), [`ItemPreviewService`](file:///home/src/wishenka/items/service.py#L67-L508), and [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L819-L995). Zero-argument callers resolve the ambient `get_default_ssrf_policy()` (cached per env/`.env` snapshot) or active `_active_policy_var`. `wishenka/config.py` imports no internal `wishenka.*` modules and emits no logs, keeping startup validation fail-fast and dependency-cycle free.
+- **Propagation**: `Settings` compiles to [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L46-L74) and flows through [`create_app`](file:///home/src/wishenka/web/app.py#L185-L193), [`preview_item_input`](file:///home/src/wishenka/web/routes/items_ui.py#L479-L481) fallback, [`wishenka.bot.__main__.run()`](file:///home/src/wishenka/bot/__main__.py#L85), [`safe_direct_route`](file:///home/src/wishenka/items/fetcher.py#L218-L232), [`validate_url`](file:///home/src/wishenka/items/fetcher.py#L70-L99), [`UrlMetadataService`](file:///home/src/wishenka/items/fetcher.py#L280-L522), [`ItemPreviewService`](file:///home/src/wishenka/items/service.py#L67-L532), and [`SSRFSafeTransport`](file:///home/src/wishenka/items/ssrf.py#L829-L1004). Zero-argument callers resolve the ambient `get_default_ssrf_policy()` (cached per env/`.env` snapshot) or active `_active_policy_var`. `wishenka/config.py` imports no internal `wishenka.*` modules and emits no logs, keeping startup validation fail-fast and dependency-cycle free.
 
 | Setting / Env Var / Constant | Default Value | Description |
 | --- | --- | --- |
@@ -1569,7 +1622,7 @@ Configurable SSRF defaults and validation live in [`wishenka/config.py`](file://
 
 ### Forbidden Network CIDRs (`DEFAULT_SSRF_FORBIDDEN_CIDRS` / `FORBIDDEN_NETWORKS`)
 
-The following 20 subnets comprise [`DEFAULT_SSRF_FORBIDDEN_CIDRS`](file:///home/src/wishenka/config.py#L14-L35) (and [`FORBIDDEN_NETWORKS`](file:///home/src/wishenka/items/ssrf.py#L39-L41)). They can be extended or replaced via `WISHENKA_SSRF_FORBIDDEN_CIDRS`, while baseline `ipaddress` safety checks in [`is_ip_safe`](file:///home/src/wishenka/items/ssrf.py#L270-L282) (`not ip.is_global`, `is_private`, `is_loopback`, `is_link_local`, `is_multicast`, `is_reserved`, `is_unspecified`, plus recursive `ip.ipv4_mapped` unwrapping) remain **unconditionally enforced** even when `ssrf_forbidden_cidrs` is set to `()` or `'[]'`:
+The following 20 subnets comprise [`DEFAULT_SSRF_FORBIDDEN_CIDRS`](file:///home/src/wishenka/config.py#L14-L35) (and [`FORBIDDEN_NETWORKS`](file:///home/src/wishenka/items/ssrf.py#L40-L43)). They can be extended or replaced via `WISHENKA_SSRF_FORBIDDEN_CIDRS`, while baseline `ipaddress` safety checks in [`is_ip_safe`](file:///home/src/wishenka/items/ssrf.py#L280-L292) (`not ip.is_global`, `is_private`, `is_loopback`, `is_link_local`, `is_multicast`, `is_reserved`, `is_unspecified`, plus recursive `ip.ipv4_mapped` unwrapping) remain **unconditionally enforced** even when `ssrf_forbidden_cidrs` is set to `()` or `'[]'`:
 - `0.0.0.0/8` (Current network)
 - `10.0.0.0/8` (Private RFC 1918)
 - `100.64.0.0/10` (Shared Address Space / CGNAT)
@@ -1655,7 +1708,7 @@ All events are logged via structured extra dictionaries under logger names `"wis
 
 | Event Name | Level | Key Context Fields | Trigger Condition |
 | :--- | :---: | :--- | :--- |
-| `marketplace_url_cleaned` | `INFO` | `url_domain`, `removed_params_count`, `removed_keys` | Stripped marketing tracking parameters from URL before fetch. |
+| `marketplace_url_cleaned` | `INFO` | `url_domain`, `removed_params_count`, `removed_keys` | Stripped marketing tracking parameters from URL before fetch. `url_domain` is `null` when no host can be determined. |
 | `marketplace_rule_matched` | `DEBUG` | `store_name`, `url_domain` | Target URL matched a registered marketplace rule. |
 | `marketplace_rules_loaded` | `INFO` | `rules_path`, `marketplaces_count`, `tracking_prefixes_count`, `tracking_keys_count`, `tracking_value_rules_count` | Initial external marketplace & tracking rules file loaded into active snapshot. |
 | `marketplace_rules_reloaded` | `INFO` | `rules_path`, `marketplaces_count`, `tracking_prefixes_count`, `tracking_keys_count`, `tracking_value_rules_count` | External marketplace & tracking rules file hot-reloaded after `stat` change. |
@@ -1682,6 +1735,8 @@ All events are logged via structured extra dictionaries under logger names `"wis
 | `cassette_recorded` | `INFO` | `method`, `uri`, `status_code`, `mode`, `marketplace`, `scenario`, `cassette_path` | New interaction fetched, sanitized, and recorded in `RECORD` mode. |
 | `cassette_refreshed` | `INFO` | `method`, `uri`, `status_code`, `mode`, `marketplace`, `scenario`, `cassette_path` | Existing interaction re-fetched, sanitized, and overwritten in `REFRESH` mode. |
 | `item_preview_plain_text` | `DEBUG` | `input_type`, `duration_ms` | Non-URL text input processed without network calls. |
+| `input_classified` | `DEBUG` | `input_type`, `url_domain`, `has_residual` | Input classified. `url_domain` is the `extract_domain` host, `null` for plain text, a truncated link or an undetermined host (see the known limits below). |
+| `item_preview_invalid_url` | `WARNING` | `input_type`, `duration_ms`, `fallback_reason="invalid_url"` | Link cut inside its credentials or impossible to clean; rejected before cache and fetch. No link, domain or exception text; truncation is not distinguished. |
 | `ssrf_policy_loaded` | `DEBUG` | `component`, `source` (`"default_settings"`), `max_response_bytes`, `allowed_schemes`, `forbidden_cidr_count` | Ambient default `SSRFPolicy` loaded/reloaded from `Settings()` when env/`.env` snapshot initializes or changes. |
 | `ssrf_policy_configured` | `DEBUG` | `component` (`"SSRFSafeTransport"`, `"UrlMetadataService"`, `"ItemPreviewService"`), `source` (`"settings"`, `"policy"`, `"max_bytes_override"`), `max_response_bytes`, `allowed_schemes`, `forbidden_cidr_count` | Component initialized with an explicit `Settings`, `SSRFPolicy`, or `max_bytes` override. |
 | `preview_cache_lookup` | `DEBUG` | `cache_outcome` (`hit`, `miss`) | Cache lookup without logging its URL or key. |
@@ -1699,7 +1754,7 @@ All events are logged via structured extra dictionaries under logger names `"wis
 | `ssrf_httpcore_exception_mapped` | `DEBUG` | `source_exception`, `mapped_exception` | `_map_httpcore_exceptions` translated a public `httpcore` transport/protocol/timeout exception to its `httpx` equivalent. |
 | `ssrf_transport_closed` | `DEBUG` | — | `SSRFSafeTransport.aclose()` closed the underlying `httpcore.AsyncConnectionPool`. |
 | `payload_size_violation` | `WARNING` | `url`, `content_length` or `streamed_bytes`, `max_allowed`, `reason` | `Content-Length` (`"content_length_exceeded"`) or streaming chunks (`"stream_chunk_overflow"`) exceed configured `self.max_bytes` (credential-redacted `url`). |
-| `fetch_and_extract_fallback` | `WARNING` | `url`, `error` | `UrlMetadataService.fetch_and_extract` caught fetch/parse failure and returned fallback `ExtractedMetadata` (credential-redacted `url`). |
+| `fetch_and_extract_fallback` | `WARNING` | `url`, `error` | `UrlMetadataService.fetch_and_extract` caught fetch/parse failure and returned fallback `ExtractedMetadata`. `url` is sanitized; for an uncleanable link it is `[invalid-url]` and `error` is the exception class name. |
 | `dns_cache_hit` | `DEBUG` | `host`, `port`, `ip_count`, `forbidden_cidr_count` | Unexpired SSRF-validated IP list returned from `DNSCache` after active-policy CIDR revalidation. |
 | `dns_cache_miss` | `DEBUG` | `host`, `port` | Cold or expired hostname initiated an uncached DNS resolution leader task. |
 | `dns_single_flight_coalesced` | `DEBUG` | `host`, `port` | Concurrent request joined an already in-flight DNS resolution on the same event loop. |
@@ -1719,13 +1774,13 @@ All events are logged via structured extra dictionaries under logger names `"wis
 
 | Event Name | Level | Key Context Fields | Trigger Condition |
 | :--- | :---: | :--- | :--- |
-| `ui_item_quick_add_preview` | `INFO` | `wishlist_id`, `actor_id`, `user_id`, `input_type`, `domain`, `store_name`, `is_fallback`, `duration_ms` | Universal input classified (`PLAIN_TEXT` or URL) and live preview card or fallback rendered. |
+| `ui_item_quick_add_preview` | `INFO` | `wishlist_id`, `actor_id`, `user_id`, `input_type`, `domain`, `store_name`, `is_fallback`, `duration_ms` | Universal input classified (`PLAIN_TEXT` or URL) and live preview card or fallback rendered. For URLs, `domain` comes only from the sanitized `preview.url` (`null` for `invalid_url`). |
 | `ui_item_quick_add_success` | `INFO` | `wishlist_id`, `item_id`, `actor_id`, `user_id`, `has_link`, `price`, `quantity` | Wish item created via Quick Add Bar or creation modal with HTMX OOB resets. |
 | `ui_item_edit_opened` | `INFO` | `wishlist_id`, `item_id`, `actor_id`, `user_id`, `mode`, `received_quantity` (edit only), `is_collaborative` | Detailed item creation (`mode="create"`) or edit (`mode="edit"`) BottomSheet modal opened. |
 | `ui_reduction_lock_rejected` | `WARNING` | `wishlist_id`, `item_id`, `actor_id`, `user_id`, `requested_quantity`, `received_quantity` | Edit submission rejected with HTTP 409 due to quantity below received units. |
 | `ui_item_edit_busy` | `WARNING` | `wishlist_id`, `item_id` | Edit modal returned HTTP 503. The sentence names no gifter. |
 | `ui_item_edit_validation_error` | `WARNING` | `stage`, `status_code`, `wishlist_id`, `item_id`, `actor_id`, `user_id` | Edit modal form or domain validation failed (HTTP 400). User-entered strings are omitted. |
-| `ui_item_quick_add_validation_error` | `WARNING` | `reason`, `status_code`, `wishlist_id`, `actor_id`, `user_id` | Quick-add submission failed validation (HTTP 400). User-entered strings are omitted. |
+| `ui_item_quick_add_validation_error` | `WARNING` | `reason`, `status_code`, `wishlist_id`, `actor_id`, `user_id` | Quick-add submission failed validation (HTTP 400). User-entered strings are omitted. `reason="empty_title"` includes the refusal of a truncated link with an empty title. |
 | `ui_modal_domain_error` | `WARNING` | `operation`, `error_type`, `status_code`, `wishlist_id`, `item_id`, `actor_id`, `user_id` | Modal/UI route encountered `WishlistArchivedError` (409) or missing/forbidden resource (404) and returned an OOB `#list-notice`. |
 | `ui_item_edit_saved` | `INFO` | `wishlist_id`, `item_id`, `actor_id`, `user_id`, `quantity`, `has_recipient` | Wish item attributes and collaborative recipient targeting saved via edit modal. |
 | `ui_item_archived` | `INFO` | `wishlist_id`, `item_id`, `actor_id`, `user_id` | Wish item safely archived via HTMX UI while preserving gifter reservations. |
@@ -1743,12 +1798,45 @@ Inside [`create_app`](file:///home/src/wishenka/web/app.py#L209-L220) lifespan, 
 In accordance with security requirements:
 - **Zero Capability Token Leaks**: Wishlist capability tokens (`public_token`, `invite_token`) are strictly omitted from item logs and exceptions.
 - **Credential handling**: Outbound requests reject URL userinfo and authorization headers.
-  [`redact_url_credentials`](file:///home/src/wishenka/items/ssrf.py#L107-L115) removes
-  userinfo from the URL fields in SSRF, size, and preview warning logs. This is not a general
-  guarantee for all derived values: `ItemPreviewDTO.url` can retain userinfo, and the fallback
-  store-name and UI domain parsing paths can derive a value from the original URL. Avoid treating
-  those values as credential-free; the remaining parsing and redaction gap is tracked in
-  `ai-tasks/WISHENKA-93/60-tech-debt.md`.
+  On the preview path, only `ItemPreviewDTO.url` always comes from
+  [`sanitize_link`](file:///home/src/wishenka/items/ssrf.py#L120-L126) output of the input link.
+  The domain and store name come from it until there is a response. On success, anti-bot,
+  HTTP-error and metadata parsing failure outcomes, they come from the final response URL after
+  redirects (host only), and on success `extracted.store_name` from the page takes priority. The
+  web route logs the domain of `ItemPreviewDTO.url`; `input_classified`
+  logs only the `extract_domain` host. A truncated or uncleanable link is rejected as
+  `invalid_url`. SSRF and size warning logs redact
+  the URL with [`redact_url_credentials`](file:///home/src/wishenka/items/ssrf.py#L109-L117).
+  **This does not stop credentials from being saved, shown or logged in every case**; see the
+  known limits below.
+- **Known limits of credential handling**:
+  - Credentials can still be saved or shown as titles and links
+    ([WISHENKA-397](https://pypost.atlassian.net/browse/WISHENKA-397)):
+    - web quick add with an empty `title` uses the raw input (except a detected truncated link);
+    - the bot draft stores the classifier's or the raw link, not the sanitized one, and the
+      details form takes the link from the raw input when none is passed;
+    - the direct link fields (web quick add `link`, create and edit modals, REST create and
+      update, bot draft link edit) do not remove credentials;
+    - `residual_text` can keep credentials of schemeless or foreign-scheme links
+      (`u:p@host.com`, `ftp://u:p@host.com`) and of a second link in the same message.
+  - A dotted username in a schemeless or foreign-scheme link can be taken for the domain
+    ([WISHENKA-397](https://pypost.atlassian.net/browse/WISHENKA-397)).
+    `john.de:pass@host.com`, `john.de@host.com` and `ftp://john.de:pass@host.com` yield
+    `normalized_url` `https://john.de` and store name `john.de`, so the username is logged as the
+    domain and fetched (including a DNS lookup). In the forms with a password, such as the first,
+    `:pass@host.com` also stays in the residual title.
+  - Some truncated forms are not detected, for example `https://john smith@host.com` or
+    `https://john.doe:12 34@host.com`. The name can reach logs, the store name and DNS, and the
+    password tail can reach the title
+    ([WISHENKA-398](https://pypost.atlassian.net/browse/WISHENKA-398)).
+  - The web preview and details form do not cap input length, and the classifier's regular
+    expressions backtrack quadratically on long input
+    ([WISHENKA-399](https://pypost.atlassian.net/browse/WISHENKA-399)).
+  - Exception text logged by `item_preview_network_error` and `item_metadata_parsing_error` has
+    not been audited ([WISHENKA-400](https://pypost.atlassian.net/browse/WISHENKA-400)).
+  - Accepted without a ticket: formally valid forms such as `https://u:12/w@host` are ordinary
+    links (`u` is the domain and the password stays in the link); secrets in query parameters are
+    not removed; previously saved links and store names are not rewritten.
 - **Bounded Policy Telemetry**: Startup and policy logs emit scalar bounds (`ssrf_forbidden_cidr_count`, `forbidden_cidr_count`, `max_response_bytes`, `allowed_schemes`) rather than dumping full CIDR lists.
 - **No Payload Leaks**: Raw HTML bodies, full upstream responses, and long user notes are never dumped into logs.
 - **Tracking Parameter Value Isolation**: URL tracking removal logs list sanitized key names only (`removed_keys=["utm_source"]`), strictly omitting query parameter values that might contain sensitive affiliate IDs or campaign tokens.
@@ -1795,6 +1883,18 @@ In accordance with security requirements:
 - **Symptom**: `ItemPreviewDTO` returns with `is_fallback=True` and `fallback_reason="response_too_large"`.
 - **Cause**: The target URL serves a response body larger than the configured ceiling (`ssrf_max_response_bytes` / `WISHENKA_SSRF_MAX_RESPONSE_BYTES`, defaulting to 2 MB / `2,097,152` bytes, or an explicit `UrlMetadataService(max_bytes=...)` override).
 - **Resolution**: Check server logs for `event="payload_size_violation"` and `event="item_preview_response_too_large"` (`max_allowed`, `content_length` / `streamed_bytes`, and `reason="content_length_exceeded"` or `"stream_chunk_overflow"`). Adjust `WISHENKA_SSRF_MAX_RESPONSE_BYTES` if larger legitimate HTML documents must be parsed; otherwise the preview degrades gracefully to manual entry, protecting the worker from OOM failures. To verify all configurable SSRF settings, env formats, fail-fast validation, cache revalidation, and observability contracts offline, run `.venv/bin/pytest tests/test_ssrf_configurable_settings.py` (uses `pytestmark = pytest.mark.timeout(30)` in [`tests/test_ssrf_configurable_settings.py`](file:///home/src/tests/test_ssrf_configurable_settings.py#L53)).
+
+### 3a. Link Rejected Before Fetch (`fallback_reason="invalid_url"`)
+
+- **Symptom**: The preview has no URL or store name (a truncated link has no title either), and
+  `item_preview_invalid_url` is logged. Quick add with an empty title may answer `400`.
+- **Cause**: The link cannot be cleaned (no host, invalid port, unparsable) or was cut inside its
+  credentials. The truncation rule also has false positives that give the same result, for
+  example `<a href="https://shop.ru">mail@x.ru</a>`, `https://intranet:8080 ... a@mail.ru`, or a
+  link with a password followed by an e-mail address. A punctuation mark attached to a port
+  without a path, as in `(https://shop.ru:443),`, also makes the link uncleanable.
+- **Resolution**: Paste only the link, without credentials, or type a title in the preview card.
+  The log omits the link on purpose, so reproduce with synthetic values.
 
 ### 4. Anti-Bot Challenge Fallbacks (Cloudflare / Qrator / WAF / Turnstile / SmartCaptcha / Avito Firewall / 200 OK & 403 / 503)
 - **Symptom**: `ItemPreviewDTO` returns with `is_fallback=True` and `fallback_reason="anti_bot_challenge"`.

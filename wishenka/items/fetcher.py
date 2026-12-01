@@ -34,6 +34,7 @@ from wishenka.items.ssrf import (
     redact_url_credentials,
     resolve_and_validate_host,
     resolve_ssrf_policy,
+    sanitize_link,
 )
 
 logger = logging.getLogger("wishenka.items")
@@ -507,14 +508,17 @@ class UrlMetadataService:
         except CassetteError:
             raise
         except Exception as exc:
-            safe_url = redact_url_credentials(url)
+            safe = sanitize_link(url)
+            safe_url = safe or "[invalid-url]"
+            # The exception text of an uncleanable link may quote part of the password.
+            error = str(exc) if safe else type(exc).__name__
             logger.warning(
                 "UrlMetadataService fetch_and_extract failed for %s: %s; returning fallback",
                 safe_url,
-                exc,
-                extra={"event": "fetch_and_extract_fallback", "url": safe_url, "error": str(exc)},
+                error,
+                extra={"event": "fetch_and_extract_fallback", "url": safe_url, "error": error},
             )
-            store_name = derive_store_name(url)
+            store_name = (derive_store_name(safe) or None) if safe else None
             return ExtractedMetadata(store_name=store_name)
 
 

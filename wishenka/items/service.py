@@ -31,8 +31,8 @@ from wishenka.items.ssrf import (
     SSRFPolicy,
     _use_ssrf_policy,
     log_ssrf_policy_event,
-    redact_url_credentials,
     resolve_ssrf_policy,
+    sanitize_link,
 )
 
 logger = logging.getLogger("wishenka.items")
@@ -138,10 +138,34 @@ class ItemPreviewService:
                 is_fallback=False,
             )
 
-        target_url = clean_url(classification.normalized_url or raw_input)
-        safe_target_url = redact_url_credentials(target_url)
+        raw_link = classification.normalized_url or raw_input
+        if classification.url_truncated or sanitize_link(raw_link) is None:
+            # Fail closed before cleaning, cache and fetch: never quote the link.
+            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            logger.warning(
+                "Link preview rejected: link cannot be cleaned safely",
+                extra={
+                    "event": "item_preview_invalid_url",
+                    "input_type": classification.input_type.value,
+                    "duration_ms": duration_ms,
+                    "fallback_reason": "invalid_url",
+                },
+            )
+            return ItemPreviewDTO(
+                input_type=classification.input_type,
+                url=None,
+                store_name=None,
+                title=classification.residual_text,
+                is_fallback=True,
+                fallback_reason="invalid_url",
+            )
+
+        # The fetch and cache key keep the original link so the SSRF credential ban applies;
+        # only the sanitized form leaves this method.
+        target_url = clean_url(raw_link)
+        safe_target_url = sanitize_link(target_url)
         url_domain = extract_domain(safe_target_url)
-        store_name = derive_store_name(safe_target_url)
+        store_name = derive_store_name(safe_target_url or "") or None
 
         cache_key = f"{self.routes.cache_identity}:{target_url}" if self.routes else target_url
         cacheable = client is None and routes is None and self.client is None
@@ -221,7 +245,7 @@ class ItemPreviewService:
                 )
             return ItemPreviewDTO(
                 input_type=classification.input_type,
-                url=target_url,
+                url=safe_target_url,
                 store_name=store_name,
                 title=classification.residual_text,
                 is_fallback=True,
@@ -248,7 +272,7 @@ class ItemPreviewService:
             )
             return ItemPreviewDTO(
                 input_type=classification.input_type,
-                url=target_url,
+                url=safe_target_url,
                 store_name=store_name,
                 title=classification.residual_text,
                 is_fallback=True,
@@ -276,7 +300,7 @@ class ItemPreviewService:
             )
             return ItemPreviewDTO(
                 input_type=classification.input_type,
-                url=target_url,
+                url=safe_target_url,
                 store_name=store_name,
                 title=classification.residual_text,
                 is_fallback=True,
@@ -298,7 +322,7 @@ class ItemPreviewService:
             )
             return ItemPreviewDTO(
                 input_type=classification.input_type,
-                url=target_url,
+                url=safe_target_url,
                 store_name=store_name,
                 title=classification.residual_text,
                 is_fallback=True,
@@ -346,7 +370,7 @@ class ItemPreviewService:
                 )
                 return ItemPreviewDTO(
                     input_type=classification.input_type,
-                    url=target_url,
+                    url=safe_target_url,
                     store_name=effective_store,
                     title=classification.residual_text,
                     is_fallback=True,
@@ -370,7 +394,7 @@ class ItemPreviewService:
                 )
                 return ItemPreviewDTO(
                     input_type=classification.input_type,
-                    url=target_url,
+                    url=safe_target_url,
                     store_name=effective_store,
                     title=classification.residual_text,
                     is_fallback=True,
@@ -394,7 +418,7 @@ class ItemPreviewService:
             )
             return ItemPreviewDTO(
                 input_type=classification.input_type,
-                url=target_url,
+                url=safe_target_url,
                 store_name=store_name,
                 title=classification.residual_text,
                 is_fallback=True,
@@ -432,7 +456,7 @@ class ItemPreviewService:
             )
             return ItemPreviewDTO(
                 input_type=classification.input_type,
-                url=target_url,
+                url=safe_target_url,
                 store_name=effective_store,
                 title=classification.residual_text,
                 is_fallback=True,
@@ -465,7 +489,7 @@ class ItemPreviewService:
             )
             return ItemPreviewDTO(
                 input_type=classification.input_type,
-                url=target_url,
+                url=safe_target_url,
                 title=extracted.title or classification.residual_text,
                 description=extracted.description,
                 image_url=extracted.image_url,
@@ -492,7 +516,7 @@ class ItemPreviewService:
             )
             return ItemPreviewDTO(
                 input_type=classification.input_type,
-                url=target_url,
+                url=safe_target_url,
                 store_name=effective_store,
                 title=classification.residual_text,
                 is_fallback=True,

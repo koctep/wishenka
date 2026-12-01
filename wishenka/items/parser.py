@@ -347,14 +347,15 @@ def normalize_currency(
 
 
 def extract_domain(url: str | None) -> str | None:
-    """Extract clean domain without port or www prefix for observability."""
+    """Host without userinfo, port, brackets and www; None if undetermined."""
     if not url:
         return None
     try:
-        domain = urlsplit(url).netloc.lower().split(":")[0]
-        if domain.startswith("www."):
-            domain = domain[4:]
-        return domain if domain else None
+        parts = urlsplit(url)
+        # The port is validated lazily: reading it rejects e.g. "https://user:pa".
+        _ = parts.port
+        domain = (parts.hostname or "").removeprefix("www.")
+        return domain or None
     except Exception:
         return None
 

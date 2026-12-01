@@ -514,7 +514,7 @@ async def preview_item_input(
     ) or ItemPreviewService(settings=getattr(request.app.state, "settings", None))
     preview = await preview_service.fetch_preview(raw_input)
     duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-    domain = extract_domain(preview.url or classification.normalized_url)
+    domain = extract_domain(preview.url)
     logger.info(
         "Quick add URL preview rendered for wishlist %s (domain=%s, store=%s, fallback=%s)",
         wishlist_id,
@@ -566,7 +566,10 @@ async def quick_add_item(
     recipient_name: Annotated[str | None, Form()] = None,
 ) -> Response:
     """Create a wish item from Quick Add Bar or modal and return card with OOB resets."""
-    effective_title = title.strip() if title and title.strip() else raw_input.strip()
+    effective_title = title.strip() if title and title.strip() else ""
+    # A truncated link holds credentials: its raw input must never become the title.
+    if not effective_title and not UniversalInputClassifier.classify(raw_input).url_truncated:
+        effective_title = raw_input.strip()
     if not effective_title:
         logger.warning(
             "Quick add validation failed (empty_title) in wishlist %s",

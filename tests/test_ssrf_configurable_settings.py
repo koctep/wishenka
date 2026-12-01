@@ -1480,8 +1480,6 @@ async def test_ssrf_observability_never_logs_url_credentials(
 
     formatter = JsonFormatter()
     for rec in caplog.records:
-        if getattr(rec, "event", None) == "input_classified":
-            continue
         formatted = formatter.format(rec)
         assert secret_user not in rec.getMessage()
         assert secret_pass not in rec.getMessage()

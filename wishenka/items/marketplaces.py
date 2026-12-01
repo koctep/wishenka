@@ -59,7 +59,7 @@ def clean_url(url: str) -> str:
     if removed_keys:
         new_query = urlencode(cleaned_tuples)
         result = urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
-        domain = extract_domain(stripped) or parts.netloc.lower().strip()
+        domain = extract_domain(stripped)
         logger.info(
             "Cleaned %d tracking parameter(s) from URL for domain %s",
             len(removed_keys),
@@ -240,7 +240,12 @@ class MarketplaceRegistry:
         """Look up marketplace rule by URL or domain string."""
         if not url_or_domain:
             return None
-        domain = extract_domain(url_or_domain) or url_or_domain.lower().strip()
+        domain = extract_domain(url_or_domain)
+        if domain is None:
+            # Only a bare domain may stand in for itself; a raw link may carry credentials.
+            if "://" in url_or_domain or "@" in url_or_domain:
+                return None
+            domain = url_or_domain.lower().strip()
         if domain.startswith("www."):
             domain = domain[4:]
         snapshot = _default_manager.get_snapshot()

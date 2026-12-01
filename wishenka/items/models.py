@@ -45,3 +45,5 @@ class InputClassificationResult:
     normalized_url: str | None = None
     residual_text: str | None = None
     raw_input: str = ""
+    # The explicit link was cut in the middle of its credentials.
+    url_truncated: bool = False

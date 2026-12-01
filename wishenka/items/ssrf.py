@@ -27,6 +27,7 @@ from wishenka.config import (
     Settings,
 )
 from wishenka.items.exceptions import InvalidUrlSchemeError, SSRFBlockedError, SSRFError
+from wishenka.items.parser import extract_domain
 
 logger = logging.getLogger("wishenka.items")
 
@@ -114,6 +115,15 @@ def redact_url_credentials(url: str) -> str:
     if parsed.userinfo or parsed.username or parsed.password:
         return str(parsed.copy_with(username="", password=""))
     return url
+
+
+def sanitize_link(url: str) -> str | None:
+    """Credential-free link, or None if the link cannot be cleaned safely.
+
+    Rejects both the "[invalid-url]" placeholder and host-less results: neither has a host.
+    """
+    safe = redact_url_credentials(url)
+    return safe if extract_domain(safe) else None
 
 
 def log_ssrf_policy_event(

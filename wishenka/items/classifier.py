@@ -22,6 +22,32 @@ DOMAIN_URL_REGEX = re.compile(
     re.IGNORECASE,
 )
 
+# "host:port" authority (not credentials), possibly followed by punctuation.
+HOST_PORT_REGEX = re.compile(
+    r"(?:\[[0-9a-f:.]+\](?::\d{0,5})?"
+    r"|(?:localhost|[^:@\[\]]+\.[^:@\[\]]+):\d{0,5})"
+    r"[.,;:!)]*",
+    re.IGNORECASE,
+)
+
+# Text right after a link match showing that the match stopped before the "@".
+QUOTE_CUT_REGEX = re.compile(r"""["'<>][^\s/?#@]*@""")
+COLON_CUT_REGEX = re.compile(r"[^/?#@]*@")
+
+
+def _is_truncated_credential_link(url: str, tail: str) -> bool:
+    """Return True if ``url`` was cut inside its credentials; ``tail`` is the text after it."""
+    authority = url.partition("//")[2]
+    if any(delimiter in authority for delimiter in "/?#"):
+        return False
+    if QUOTE_CUT_REGEX.match(tail):
+        return True
+    return (
+        ":" in authority
+        and not HOST_PORT_REGEX.fullmatch(authority)
+        and COLON_CUT_REGEX.match(tail) is not None
+    )
+
 
 class UniversalInputClassifier:
     """Classifies user input into plain text, explicit URLs, implicit URLs, or composite shares."""
@@ -30,6 +56,7 @@ class UniversalInputClassifier:
     def classify(cls, raw_text: str) -> InputClassificationResult:
         """Classify raw user text and extract normalized URLs or residual text."""
         cleaned = raw_text.strip()
+        url_truncated = False
         if not cleaned:
             result = InputClassificationResult(
                 input_type=InputType.PLAIN_TEXT,
@@ -44,6 +71,7 @@ class UniversalInputClassifier:
             suffix = cleaned[match_explicit.end() :]
             residual = f"{prefix} {suffix}"
             residual = re.sub(r"\s+", " ", residual).strip()
+            url_truncated = _is_truncated_credential_link(url, cleaned[match_explicit.end() :])
 
             if not residual:
                 result = InputClassificationResult(
@@ -91,7 +119,12 @@ class UniversalInputClassifier:
                 raw_input=raw_text,
             )
 
-        url_domain = extract_domain(result.normalized_url)
+        if url_truncated:
+            # The residual holds the rest of the username or password: never expose it.
+            result.url_truncated = True
+            result.residual_text = None
+
+        url_domain = None if url_truncated else extract_domain(result.normalized_url)
         logger.debug(
             "Universal input classified as %s (domain=%s, has_residual=%s)",
             result.input_type.value,
