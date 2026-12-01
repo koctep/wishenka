@@ -1,6 +1,7 @@
 """SSRF protection, IP classification, non-blocking DNS, and secure HTTPX transport."""
 
 import asyncio
+import contextlib
 import ipaddress
 import logging
 import os
@@ -12,6 +13,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Se
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -373,11 +375,20 @@ class DNSCache:
         return len(self._entries)
 
 
+@dataclass(slots=True)
+class _Flight:
+    """A shared resolution task and the number of callers waiting for it."""
+
+    task: asyncio.Task[list[str]]
+    waiters: int = 0
+
+
+_FlightKey = tuple[tuple[str, int], tuple[IPNetwork, ...]]
+
 _dns_cache = DNSCache()
-_in_flight_resolutions: WeakKeyDictionary[
-    asyncio.AbstractEventLoop,
-    dict[tuple[tuple[str, int], tuple[IPNetwork, ...]], asyncio.Future[list[str]]],
-] = WeakKeyDictionary()
+_in_flight_resolutions: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_FlightKey, _Flight]] = (
+    WeakKeyDictionary()
+)
 
 
 def clear_dns_cache() -> None:
@@ -482,6 +493,73 @@ async def _resolve_and_validate_uncached(
     return resolved_ips
 
 
+def _drop_flight(
+    flights: dict[_FlightKey, _Flight], key: _FlightKey, task: asyncio.Task[Any] | None
+) -> None:
+    """Remove the registry entry for ``key`` only if it still belongs to ``task``."""
+    flight = flights.get(key)
+    if flight is not None and flight.task is task:
+        del flights[key]
+
+
+def _on_flight_done(
+    flights: dict[_FlightKey, _Flight], key: _FlightKey, task: asyncio.Task[list[str]]
+) -> None:
+    """Drop a finished flight and mark its exception as retrieved.
+
+    A task cancelled before its first step never runs its own cleanup, and every
+    waiter may be cancelled before reading the outcome.
+    """
+    _drop_flight(flights, key, task)
+    if not task.cancelled():
+        task.exception()
+
+
+async def _run_shared_resolution(
+    flights: dict[_FlightKey, _Flight],
+    key: _FlightKey,
+    host: str,
+    clean_host: str,
+    port: int,
+    active_networks: tuple[IPNetwork, ...],
+) -> list[str]:
+    """Resolve once for all waiters, cache a non-empty result and leave the registry."""
+    try:
+        resolved_ips = await _resolve_and_validate_uncached(host, clean_host, port, active_networks)
+        if resolved_ips:
+            _dns_cache.put(clean_host, port, resolved_ips)
+        return resolved_ips
+    finally:
+        # Same step as the cache write: no caller can see neither and start another lookup.
+        _drop_flight(flights, key, asyncio.current_task())
+
+
+async def _join_flight(
+    flights: dict[_FlightKey, _Flight], key: _FlightKey, flight: _Flight
+) -> list[str]:
+    """Wait for a shared resolution; cancelling a caller affects only that caller.
+
+    The last waiter to be cancelled also cancels the shared task and waits for it to finish.
+    """
+    flight.waiters += 1
+    try:
+        # Unlike awaiting the task, asyncio.wait never cancels it along with the caller.
+        await asyncio.wait([flight.task])
+    except asyncio.CancelledError:
+        flight.waiters -= 1
+        if not flight.waiters and not flight.task.done():
+            # No await between the check and the cancel: later callers start a new flight.
+            _drop_flight(flights, key, flight.task)
+            flight.task.cancel()
+            # Repeated cancellations (anyio scopes are level-triggered) must not cut
+            # the cleanup short; the first one is re-raised below.
+            while not flight.task.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait([flight.task])
+        raise
+    return list(flight.task.result())
+
+
 async def resolve_and_validate_host(
     host: str,
     port: int = 80,
@@ -575,11 +653,11 @@ async def resolve_and_validate_host(
         )
         return cached_ips
 
-    loop = asyncio.get_running_loop()
     key = (_normalize_dns_key(clean_host, port), active_networks)
-    loop_in_flight = _in_flight_resolutions.setdefault(loop, {})
-    existing_future = loop_in_flight.get(key)
-    if existing_future is not None:
+    flights = _in_flight_resolutions.setdefault(asyncio.get_running_loop(), {})
+    flight = flights.get(key)
+    # A finished task may still be registered until its done-callback runs.
+    if flight is not None and not flight.task.done():
         logger.debug(
             "DNS resolution coalesced onto in-flight lookup for host '%s' on port %d",
             clean_host,
@@ -590,7 +668,7 @@ async def resolve_and_validate_host(
                 "port": port,
             },
         )
-        return list(await asyncio.shield(existing_future))
+        return await _join_flight(flights, key, flight)
 
     logger.debug(
         "DNS cache miss for host '%s' on port %d",
@@ -602,28 +680,17 @@ async def resolve_and_validate_host(
             "port": port,
         },
     )
-    future: asyncio.Future[list[str]] = loop.create_future()
-    loop_in_flight[key] = future
-    try:
-        resolved_ips = await _resolve_and_validate_uncached(host, clean_host, port, active_networks)
-    except Exception as exc:
-        if not future.done():
-            future.set_exception(exc)
-            future.exception()
-        raise
-    except BaseException:
-        if not future.done():
-            future.cancel()
-        raise
-    else:
-        if resolved_ips:
-            _dns_cache.put(clean_host, port, resolved_ips)
-        if not future.done():
-            future.set_result(resolved_ips)
-        return list(resolved_ips)
-    finally:
-        if loop_in_flight.get(key) is future:
-            loop_in_flight.pop(key, None)
+    # The task must inherit the creator's contextvars (no ``context=``): log filters
+    # rely on them to keep private link previews out of the log.
+    task = asyncio.create_task(
+        _run_shared_resolution(flights, key, host, clean_host, port, active_networks)
+    )
+    task.add_done_callback(partial(_on_flight_done, flights, key))
+    flight = _Flight(task)
+    # An eager task factory may have finished the task already: nothing would remove it.
+    if not task.done():
+        flights[key] = flight
+    return await _join_flight(flights, key, flight)
 
 
 _pinned_ips_var: ContextVar[dict[tuple[str, int], list[str]] | None] = ContextVar(
