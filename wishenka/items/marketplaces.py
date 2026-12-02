@@ -4,7 +4,14 @@ import logging
 import re
 from pathlib import Path
 from typing import Protocol, runtime_checkable
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import (
+    parse_qsl,
+    unquote_to_bytes,
+    urlencode,
+    urlparse,
+    urlsplit,
+    urlunsplit,
+)
 
 from wishenka.items.parser import extract_domain
 from wishenka.items.rules_config import (
@@ -349,8 +356,167 @@ class AliExpressRule(BaseMarketplaceRule):
         return result
 
 
+_TEMU_HOSTS = frozenset({"temu.com", "www.temu.com"})
+# Optional leading locale segment ("fr/", "pt-br/"). Used inside the path regexes below.
+_TEMU_LOCALE = r"(?:[a-z]{2}(?:-[a-z]{2,3})?/)?"
+# Digit classes are spelled [0-9] (not \d): \d also matches Arabic-Indic and fullwidth digits.
+# Path regexes end with \Z (not $): "$" also matches before a trailing newline (e.g. "%0A").
+# Slug form: /[<locale>/]<slug>-g-<id>.html. The slug (possibly empty) is captured raw and
+# checked by _temu_slug_is_safe before it may reach a stored/fetched URL.
+_TEMU_SLUG_PATH_RE = re.compile(
+    rf"^/{_TEMU_LOCALE}(?P<slug>[^/]*)-g-(?P<pid>[0-9]{{8,20}})\.html/?\Z", re.IGNORECASE
+)
+# Query form: /[<locale>/]goods.html?goods_id=<id>; the id is checked with fullmatch.
+_TEMU_GOODS_PATH_RE = re.compile(rf"^/{_TEMU_LOCALE}goods\.html/?\Z", re.IGNORECASE)
+_TEMU_GOODS_ID_RE = re.compile(r"[0-9]{8,20}")
+_TEMU_VARIANT_KEYS = ("sku_id", "skuid")
+# Matched with fullmatch, so no anchors are needed.
+_TEMU_VARIANT_VALUE_RE = re.compile(r"[0-9]{1,20}")
+# Conservative slug alphabet: unreserved characters plus "%" (escapes validated separately).
+_TEMU_SLUG_MAX_LEN = 200
+_TEMU_SLUG_RE = re.compile(rf"[A-Za-z0-9_.~%-]{{0,{_TEMU_SLUG_MAX_LEN}}}")
+_TEMU_BAD_PCT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_TEMU_UNRESERVED_BYTES = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+)
+
+
+def _temu_slug_is_safe(slug: str) -> bool:
+    """Return True if a slug may be copied into a stored/fetched URL.
+
+    Only ``[A-Za-z0-9_.~%-]`` (max 200 chars) and no ``..``. Every ``%XX`` must be well formed
+    and the escaped bytes must form valid UTF-8 where each escaped ASCII byte is unreserved
+    (so controls, space, ``/``, backslash, ``%`` and other specials are rejected).
+    """
+    if not _TEMU_SLUG_RE.fullmatch(slug) or ".." in slug or _TEMU_BAD_PCT_RE.search(slug):
+        return False
+    if "%" not in slug:
+        return True
+    raw = unquote_to_bytes(slug)
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return all(byte >= 0x80 or byte in _TEMU_UNRESERVED_BYTES for byte in raw)
+
+
+class TemuRule(BaseMarketplaceRule):
+    """Temu rule: two exact hosts, allowlist canonicalization of product links.
+
+    Accepted product links (host ``temu.com`` or ``www.temu.com``, optional locale prefix such
+    as ``fr/`` or ``pt-br/``): ``/<slug>-g-<id>.html`` (slug may be empty, must be safe) and
+    ``/goods.html?goods_id=<id>``, where ``<id>`` is 8-20 ASCII digits (non-ASCII digits are
+    rejected). The user's own path form and slug are kept; only tracking is stripped.
+    """
+
+    domains: tuple[str, ...] = ("temu.com",)
+    store_name: str = "Temu"
+    store_icon_url: str | None = None
+    store_name_overrides_page: bool = True
+    strict_pricing: bool = True
+    requires_product_url: bool = True
+
+    def matches(self, domain: str) -> bool:
+        """Match only temu.com and www.temu.com; other subdomains are out of scope."""
+        if not domain:
+            return False
+        clean = domain.lower().strip()
+        if clean.startswith("www."):
+            clean = clean[4:]
+        return clean in self.domains
+
+    def matches_host(self, host: str) -> bool:
+        """Accept only the two in-scope raw hosts."""
+        return host.lower().strip() in _TEMU_HOSTS
+
+    def _identify(self, url: str) -> tuple[str, str | None] | None:
+        """Return (product id, slug or None) for an in-scope product link.
+
+        The slug is the safe user slug (possibly empty) for the slug form and None for the
+        ``goods.html?goods_id=`` form. Returns None for anything else, including unsafe slugs.
+        """
+        try:
+            parts = urlparse((url or "").strip())
+            host = (parts.hostname or "").lower()
+            _ = parts.port  # raises ValueError on a malformed port
+            query = parse_qsl(parts.query, keep_blank_values=True)
+        except ValueError:
+            return None
+        if host not in _TEMU_HOSTS or parts.username or parts.password:
+            return None
+        match = _TEMU_SLUG_PATH_RE.match(parts.path)
+        if match:
+            slug = match.group("slug")
+            return (match.group("pid"), slug) if _temu_slug_is_safe(slug) else None
+        if _TEMU_GOODS_PATH_RE.match(parts.path):
+            for key, val in query:
+                if key.lower() == "goods_id" and _TEMU_GOODS_ID_RE.fullmatch(val):
+                    return val, None
+        return None
+
+    def product_identity(self, url: str) -> str | None:
+        """Return the numeric product id of an in-scope product link, else None."""
+        found = self._identify(url)
+        return found[0] if found else None
+
+    def clean_url(self, url: str) -> str:
+        """Strip tracking from a product link, keeping the user's path form and slug.
+
+        Slug form gives ``https://www.temu.com/<slug>-g-<id>.html[?sku_id=<n>]`` (locale
+        dropped); the query form gives
+        ``https://www.temu.com/goods.html?goods_id=<id>[&sku_id=<n>]``. The first
+        ``sku_id``/``skuId`` made of 1-20 ASCII digits is kept as ``sku_id``; all other
+        parameters are dropped and logged by key name only. Non-product links and links with an
+        unsafe slug get the generic cleanup.
+        """
+        found = self._identify(url)
+        if found is None:
+            return super().clean_url(url)
+        pid, slug = found
+        query = parse_qsl(urlparse(url.strip()).query, keep_blank_values=True)
+        sku: str | None = None
+        removed: list[str] = []
+        id_used = slug is not None  # the slug form has no goods_id to keep
+        for key, val in query:
+            if (
+                sku is None
+                and key.lower() in _TEMU_VARIANT_KEYS
+                and _TEMU_VARIANT_VALUE_RE.fullmatch(val)
+            ):
+                sku = val
+            elif not id_used and key.lower() == "goods_id" and val == pid:
+                id_used = True
+            else:
+                removed.append(key)
+        if slug is None:
+            path = "/goods.html"
+            pairs = [("goods_id", pid)]
+        else:
+            path = f"/{slug}-g-{pid}.html"
+            pairs = []
+        if sku:
+            pairs.append(("sku_id", sku))
+        result = urlunsplit(("https", "www.temu.com", path, urlencode(pairs), ""))
+        if removed:
+            logger.info(
+                "Cleaned %d parameter(s) from Temu URL",
+                len(removed),
+                extra={
+                    "event": "marketplace_url_cleaned",
+                    "url_domain": "temu",
+                    "removed_params_count": len(removed),
+                    "removed_keys": removed,
+                },
+            )
+        return result
+
+
 # Always-on rules, consulted before snapshot rules so an external rules file cannot drop them.
-_BUILTIN_RULES: tuple[MarketplaceRule, ...] = (AmazonEsRule(), AliExpressRule())
+_BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
+    AmazonEsRule(),
+    AliExpressRule(),
+    TemuRule(),
+)
 
 _DEFAULT_RULES: tuple[MarketplaceRule, ...] = (
     OzonRule(),
@@ -485,6 +651,7 @@ __all__ = [
     "MarketplaceRule",
     "MegamarketRule",
     "OzonRule",
+    "TemuRule",
     "WildberriesRule",
     "YandexMarketRule",
     "clean_url",

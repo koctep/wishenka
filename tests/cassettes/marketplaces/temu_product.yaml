@@ -1,0 +1,43 @@
+# Synthetic fixture (WISHENKA-412): hand-written, not recorded from the live site
+# Modelled on the typical OpenGraph + JSON-LD Product markup; no live request is made (the real site is bot-protected).
+version: 1
+marketplace: temu
+scenario: product
+interactions:
+  - recorded_at: "2026-12-02T00:00:00Z"
+    request:
+      method: GET
+      uri: https://www.temu.com/x-g-601099512345678.html?sku_id=17592186044416
+      headers:
+        accept:
+          - text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8
+        accept-language:
+          - ru-RU,ru;q=0.9,en;q=0.8
+        user-agent:
+          - Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1
+      body: null
+    response:
+      status:
+        code: 200
+        message: OK
+      http_version: HTTP/1.1
+      headers:
+        content-type:
+          - text/html; charset=utf-8
+      body:
+        string: |
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <title>Wireless Bluetooth Earbuds Sport 5.3 - Temu</title>
+            <meta property="og:title" content="Wireless Bluetooth Earbuds Sport 5.3">
+            <meta property="og:image" content="https://img.kwcdn.com/product/open/earbuds-sport-53.jpg">
+            <script type="application/ld+json">
+            {"@context":"https://schema.org","@type":"Product","name":"Wireless Bluetooth Earbuds Sport 5.3","image":"https://img.kwcdn.com/product/open/earbuds-sport-53.jpg","offers":{"@type":"Offer","price":"14.99","priceCurrency":"USD"}}
+            </script>
+          </head>
+          <body>
+            <h1>Wireless Bluetooth Earbuds Sport 5.3</h1>
+          </body>
+          </html>

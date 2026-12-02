@@ -93,6 +93,13 @@ The `wishenka.items` package and its integration with `wishenka.wishlists` imple
      `https://www.aliexpress.com/item/<id>.html[?sku_id=<n>]` and applies strict price and
      currency extraction (see sections 2, 5 and 6). Other AliExpress hosts and TLDs are not
      supported and keep their previous behavior.
+   - Supported international store: **Temu** (`WISHENKA-412`), an always-on built-in rule for
+     exactly two hosts (`temu.com`, `www.temu.com`) that keeps the user's slug and canonicalizes
+     product links to `https://www.temu.com/<slug>-g-<id>.html[?sku_id=<n>]` (or
+     `https://www.temu.com/goods.html?goods_id=<id>[&sku_id=<n>]` for the query form) and applies
+     strict price and currency extraction (see sections 2, 5 and 6). Its link shapes are not
+     verified against the live site (see *Known limitations of Temu support*). Other Temu
+     hosts are not supported and keep their previous behavior.
    - Resolves canonical store names and platform aliases (e.g. `wb.ru` $\rightarrow$ `Wildberries`, `m.avito.ru` $\rightarrow$ `Авито`).
 3. **Server-Side Request Forgery (SSRF) Defense**:
    - Multi-layered defense-in-depth driven by an immutable [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L49-L77) resolved from [`Settings`](file:///home/src/wishenka/config.py#L68-L205) (`WISHENKA_SSRF_*` environment variables / `.env`), preventing outbound calls to internal infrastructure, local loops, cloud metadata services, and unroutable addresses:
@@ -188,7 +195,7 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
   - `BaseMarketplaceRule.store_name_overrides_page: bool = False`. When a rule sets it to `True`,
     `derive_store_name` returns the rule's `store_name` even if the page supplies `og:site_name`
     or a brand (see section 5).
-  - Optional hooks added for AliExpress (`WISHENKA-411`). Every default keeps the previous
+  - Optional hooks added for AliExpress (`WISHENKA-411`) and reused by Temu (`WISHENKA-412`). Every default keeps the previous
     behavior, so existing and externally configured rules are unaffected:
     - `strict_pricing: bool = False`: when `True`, the extractor empties price and currency
       together instead of guessing (see *AliExpress strict pricing* in section 5).
@@ -261,6 +268,64 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
       port is cleaned by the generic cleaner (tracking parameters only), not canonicalized. On the
       preview path such a link never reaches the network (`not_a_product_link`, see section 6).
     - **Idempotence**: cleaning an already canonical link returns it unchanged.
+  - **Temu (`TemuRule`, `WISHENKA-412`)**: `("temu.com",)`, store name `"Temu"`,
+    `store_name_overrides_page = True`, `strict_pricing = True`, `requires_product_url = True`. It
+    sets the same four hooks as AliExpress (`strict_pricing`, `requires_product_url`,
+    `matches_host`, `product_identity`), so strict pricing and the product-link checks are
+    described in sections 5 and 6 and are not repeated here. Like the other two it is not part of
+    `_DEFAULT_RULES` (see *Always-on built-in rules* below).
+    - **Hosts (exactly two)**: `temu.com` and `www.temu.com` (case-insensitive). `matches_host`
+      checks the raw host, so `www.www.temu.com`, `www.m.temu.com`, `m.temu.com`, any other
+      subdomain, a trailing-dot host and other TLDs are out of scope: `get_rule` returns `None`
+      for them and their behavior is unchanged (generic cleaning; no rule, so the store name is
+      never `Temu`: it is whatever `derive_store_name` gives, i.e. the host after ONE leading
+      `www.` is stripped by `extract_domain`, because `KNOWN_STORES` has no Temu entry).
+      Measured on `https://<host>/x`: `m.temu.com` gives `m.temu.com`, `www.m.temu.com` gives
+      `m.temu.com`, `www.www.temu.com` gives `www.temu.com` (it looks like the in-scope host
+      name but is not Temu) and `temu.com.` gives `temu.com.`. `matches` strips one `www.` and compares with `temu.com`, which is why the
+      raw-host check is needed (see *Raw-host check* below).
+    - **Accepted inputs**: the path must be `/[<locale>/]<slug>-g-<id>.html` (optional trailing
+      slash) or `[/<locale>]/goods.html?goods_id=<id>`, where `<id>` is 8 to 20 ASCII digits and
+      `<locale>` is one optional segment shaped `xx` or `xx-yy` / `xx-yyy` (letters, for example
+      `fr/` or `pt-br/`). The path patterns are case-insensitive. Digits are matched as
+      `[0-9]` and the id, the `goods_id` value and the `sku_id` value with `fullmatch`; path
+      patterns end with `\Z`. Non-ASCII digits (Arabic-Indic, fullwidth) and a trailing newline
+      (`%0A`) are therefore not product links. Credentials in the authority and a malformed port
+      make the link a non-product link as well.
+    - **Product link**: `product_identity` returns the numeric id for both forms and `None` for
+      anything else (including an unsafe slug). It is id-based: two links with different slugs but
+      the same id have the same identity.
+    - **Canonical forms (as implemented)**:
+      - Slug form: `https://www.temu.com/<slug>-g-<id>.html[?sku_id=<n>]`. The user's own slug is
+        kept (the slug may be empty, giving `/-g-<id>.html` only when the user wrote it). The
+        locale segment, fragment, port, `;params`, trailing slash and every query parameter except
+        a numeric `sku_id` / `skuId` are dropped. The scheme is forced to `https` and the host to
+        `www.temu.com`; `-g-` and `.html` are written in lowercase.
+      - Query form: `https://www.temu.com/goods.html?goods_id=<id>[&sku_id=<n>]`. It is kept as a
+        `goods.html` link (it is not folded into a `-g-` path); the locale segment is dropped.
+      - Different slugs for one id do **not** collapse into one canonical string (accepted; see
+        *Known limitations of Temu support*).
+    - **Variant parameter**: `sku_id` (or `skuId`, key matched case-insensitively) with 1 to 20
+      ASCII digits survives and is written as `sku_id`; the first valid occurrence wins. Every
+      other parameter (`spm`, `utm_*`, a non-numeric or repeated `sku_id`, a second `goods_id`,
+      ...) is dropped. In the slug form a `goods_id` in the query is dropped too. In the query
+      form the `goods_id` equal to the identified id is kept and is not counted as removed.
+    - **Safe-slug rule (`_temu_slug_is_safe`)**: because the slug is copied into a link that is
+      stored and fetched, it must match `[A-Za-z0-9_.~%-]{0,200}` (length bound 200), must not
+      contain `..`, and every `%` must start a valid `%XX` escape. Escaped bytes must form valid
+      UTF-8, and an escaped ASCII byte must be an unreserved character, so controls, space,
+      `/`, backslash, an escaped `%` and other specials are rejected. An unsafe slug makes the
+      link **not a product link**: `product_identity` returns `None`, `clean_url` falls back to
+      the generic cleaner (tracking parameters only) and, on the preview path, the link never
+      reaches the network (`not_a_product_link`).
+    - **Generic fallback**: a link on one of the two hosts that is not a product link (home page,
+      search, other path shapes, a short id, an unsafe slug, a locale outside the accepted
+      shapes), a link with credentials or a link with a malformed port is cleaned by the generic
+      cleaner, not canonicalized.
+    - **Logging**: when something is dropped, `marketplace_url_cleaned` is logged with
+      `url_domain="temu"` (a constant label, not the host), the removed count and the removed key
+      names only. The kept `goods_id` is not listed as removed.
+    - **Idempotence**: cleaning an already canonical link returns it unchanged.
 - **External Rules Schema & Hot-Reload Manager ([`wishenka/items/rules_config.py`](file:///home/src/wishenka/items/rules_config.py))**:
   - **Pydantic v2 Schemas** (`ConfigDict(frozen=True, extra="forbid")`):
     - [`MarketplaceRulesFileConfig`](file:///home/src/wishenka/items/rules_config.py#L168-L177): `version: Literal[1] = 1`, `tracking: TrackingConfig`, `marketplaces: tuple[MarketplaceRuleConfig, ...]` (defaults to `DEFAULT_MARKETPLACE_CONFIGS`).
@@ -274,20 +339,20 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - `configure(path)` loads initial rules (or resets to defaults when `path` is `None`/blank). `reload_if_changed()` compares `(st_mtime_ns, st_size, st_ino)` via `os.stat` (skipping unchanged files and repeated failed stat signatures), and `reload()` forces a reload.
     - Fault tolerance: on `OSError`, `yaml.YAMLError`, `json.JSONDecodeError`, `ValueError`, or `ValidationError`, preserves the last valid `MarketplaceRulesSnapshot` (or built-in defaults on initial load failure) and logs `marketplace_rules_load_failed` / `marketplace_rules_reload_failed`.
 - **Always-on built-in rules (`_BUILTIN_RULES`)**:
-  - `_BUILTIN_RULES = (AmazonEsRule(), AliExpressRule())` is consulted by
+  - `_BUILTIN_RULES = (AmazonEsRule(), AliExpressRule(), TemuRule())` is consulted by
     `MarketplaceRegistry.get_rule` before the snapshot rules. It is independent of the active
     `MarketplaceRulesSnapshot`, so `MarketplaceRegistry.configure(path)` with an external rules
-    file, a reload or a failed reload cannot remove Amazon.es or AliExpress support. The rules are
+    file, a reload or a failed reload cannot remove Amazon.es, AliExpress or Temu support. The rules are
     not configurable through the external file (hosts, parameter allowlists, path patterns and
     store names are constants in the code).
   - Because the built-in rules are consulted first, an external file entry that lists
-    `amazon.es` or `aliexpress.com` never takes precedence over them.
+    `amazon.es`, `aliexpress.com` or `temu.com` never takes precedence over them.
 - **Registry [`MarketplaceRegistry`](file:///home/src/wishenka/items/marketplaces.py#L205-L281)**:
   - Facade over `_default_manager` providing `get_manager()`, `configure(path)`, `reload()`, `reload_if_changed()`, `reset_to_defaults()`, `register(rule)` (appends in-process extra rules preserved across snapshot reloads), `get_rule(url_or_domain)`, `clean_url(url)`, and `derive_store_name(url_or_domain)`.
   - Logs `marketplace_rule_matched` (at `DEBUG`) upon successful rule dispatch.
   - `MarketplaceRegistry.clean_url(url)` is the cleaning entry point of the preview service
     (`ItemPreviewService.fetch_preview`, `WISHENKA-410`): it dispatches to the matching rule's
-    `clean_url`, so rule-specific canonicalization (Amazon.es) applies. Every other built-in or
+    `clean_url`, so rule-specific canonicalization (Amazon.es, AliExpress, Temu) applies. Every other built-in or
     configured rule uses the generic cleaner, so their results are unchanged. The module-level
     `clean_url` remains the generic cleaner; the cassette tooling still uses it (see
     *Known limitations*).
@@ -299,7 +364,7 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     the rule's optional `matches_host` (rules without it accept every host). The check is needed
     because `extract_domain` strips one `www.` and `AliExpressRule.matches` strips another, so
     `www.ru.aliexpress.com` and `www.www.aliexpress.com` would otherwise match; with the raw host
-    they are rejected, `get_rule` returns `None` and they keep the generic behavior. A rejected
+    they are rejected (the same holds for `www.www.temu.com`, `TemuRule.matches_host`), `get_rule` returns `None` and they keep the generic behavior. A rejected
     rule does not stop the search: later rules are still tried.
 
 ### 3. SSRF Protection Suite (`wishenka.items.ssrf`)
@@ -533,7 +598,7 @@ Parses HTML documents using `BeautifulSoup4` with a multi-level fallback cascade
     legacy whole-unit helper and truncates the fraction. The preview uses the decimal helper.
   - `extract_currency` recognizes supported codes and inline labels; `normalize_currency`
     resolves the currency or falls back to `RUB`. See the pricing notes below.
-  - [`derive_store_name`](file:///home/src/wishenka/items/parser.py#L363-L391): Resolves store name via priority: a matching rule with `store_name_overrides_page` (Amazon.es returns `"Amazon"` and AliExpress returns `"AliExpress"`, ignoring `og:site_name` and brand) $\rightarrow$ OpenGraph `og:site_name` $\rightarrow$ brand $\rightarrow$ [`MarketplaceRegistry.derive_store_name`](file:///home/src/wishenka/items/marketplaces.py#L276) (configured/registered rules take precedence over static fallbacks) $\rightarrow$ `KNOWN_STORES` domain map $\rightarrow$ clean domain.
+  - [`derive_store_name`](file:///home/src/wishenka/items/parser.py#L363-L391): Resolves store name via priority: a matching rule with `store_name_overrides_page` (Amazon.es returns `"Amazon"`, AliExpress returns `"AliExpress"` and Temu returns `"Temu"`, ignoring `og:site_name` and brand) $\rightarrow$ OpenGraph `og:site_name` $\rightarrow$ brand $\rightarrow$ [`MarketplaceRegistry.derive_store_name`](file:///home/src/wishenka/items/marketplaces.py#L276) (configured/registered rules take precedence over static fallbacks) $\rightarrow$ `KNOWN_STORES` domain map $\rightarrow$ clean domain.
 
 #### Amazon.es fallback extraction layer (`WISHENKA-410`)
 
@@ -600,6 +665,14 @@ only together with an explicit currency; otherwise **both** `price` and `currenc
   `preview.currency` is empty. Tracked in [WISHENKA-459](https://pypost.atlassian.net/browse/WISHENKA-459).
 - **Logging**: both events are `DEBUG` and carry only `url_domain` and a reason code, never a
   price, a currency or a product id.
+
+#### Temu strict pricing (`WISHENKA-412`)
+
+`TemuRule` sets `strict_pricing = True`, so the extractor applies exactly the policy of *AliExpress
+strict pricing* above (ambiguous price, ignored list prices, no currency guess, price and currency
+emptied together, the same two `DEBUG` events). Temu has no selectors or fallback layer either:
+only JSON-LD, OpenGraph, Microdata and `<title>` are used. There is no Temu-specific parsing code.
+The raw `<title>` is still used as a title (see *Known limitations of Temu support*).
 
 #### International prices and currency
 
@@ -732,17 +805,18 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
   - For `PLAIN_TEXT`, returns manual entry preview immediately without network activity.
   - For `EXPLICIT_URL`, `IMPLICIT_URL`, and `COMPOSITE_SHARE`, first rejects a link that is `url_truncated` or for which [`sanitize_link`](file:///home/src/wishenka/items/ssrf.py#L123-L129) returns `None` (see *Rejected links* below).
   - Otherwise cleans the link with `MarketplaceRegistry.clean_url` (tracking parameters, plus rule-specific canonicalization such as Amazon.es) and applies `sanitize_link` to the result. Every `ItemPreviewDTO.url`, including success, comes from that sanitized link, as do the initial `url_domain` and `store_name`. The fetch and the cache key keep the original link, so a link with credentials is still blocked (`ssrf_blocked`).
-  - **Product-link guard (`WISHENKA-411`)**: the service looks up the rule for the cleaned link. When it is a `BaseMarketplaceRule` with `requires_product_url` (AliExpress), the source product id is `product_identity(cleaned link)`; the resulting non-product and redirect checks are described under *AliExpress product-link checks*. Other stores are unaffected.
+  - **Product-link guard (`WISHENKA-411`)**: the service looks up the rule for the cleaned link. When it is a `BaseMarketplaceRule` with `requires_product_url` (AliExpress, Temu), the source product id is `product_identity(cleaned link)`; the resulting non-product and redirect checks are described under *Product-link checks*. Other stores are unaffected.
   - After a response (success, anti-bot, HTTP error or metadata parsing failure), `url_domain` and `store_name` are derived from the host of the final response URL after redirects, falling back to the values from the sanitized link. On success, `extracted.store_name` from the page takes priority.
 - **Rejected links (`fallback_reason="invalid_url"`)**:
   - Returned before `clean_url`, the cache and any network access: `url=None`, `store_name=None`, `is_fallback=True`, and `title=classification.residual_text` (`None` for a truncated link).
   - Logs `item_preview_invalid_url` (`WARNING`) without the link, domain, residual text or exception text.
   - Applies to any uncleanable link, with or without credentials (for example `https://host:abc/x`).
-- **AliExpress product-link checks (`WISHENKA-411`)** (rules with `requires_product_url`):
+- **Product-link checks (`WISHENKA-411`, AliExpress; `WISHENKA-412`, Temu)** (rules with `requires_product_url`). The text below describes AliExpress; Temu follows the same logic with its own `product_identity` (numeric id from the slug or `goods.html` form) and store name `Temu`:
   - **Non-product link (`fallback_reason="not_a_product_link"`)**: when `product_identity(cleaned link)` is `None` (home page, search, a path without a valid id, an id of the wrong length), the service returns before the cache lookup and before any network or DNS access. The DTO has `url` = the sanitized cleaned link, the store name derived from it (`AliExpress`), `title=classification.residual_text`, `is_fallback=True`, no price, and the default currency. It logs `item_preview_non_product_link` (`INFO`).
   - **Redirect off the product (`fallback_reason="redirected_off_product"`)**: after the response URL is known and before the anti-bot scan, `product_identity(response_url)` must equal the source id. The check runs on a fresh fetch and on a preview-cache hit alike (the cached final URL is compared). A redirect to the home page, a login host, `m.aliexpress.com`, a `/_____tmd_____/punish` page or another product id degrades with the cleaned source link and store name kept, `title=classification.residual_text`, and `item_preview_redirect_rejected` (`WARNING`). A redirect between the five hosts to the same id (for example `www.aliexpress.com` to `aliexpress.ru`, optionally with a trailing slash or query) is followed normally. SSRF validation still applies to every hop.
   - The off-list target is still requested and read before it is discarded, and the check does not run on the HTTP error branch (`403`, `429`, `503` after a redirect); see *Known limitations of AliExpress support*.
   - **Store name**: `AliExpress` is forced by the rule marker over `og:site_name` and brand on the five hosts; other AliExpress hosts keep the page-provided name.
+  - **Temu specifics (`WISHENKA-412`)**: the identity is the numeric id only, so a redirect to the same id with another slug, a locale prefix, or between `temu.com` and `www.temu.com` is accepted, while a redirect to `m.temu.com`, another host, the home page or another id degrades with `redirected_off_product`. A link with an unsafe slug is `not_a_product_link`. `Temu` is forced as the store name on the two hosts; links on other Temu hosts have no rule and keep the generic name (page-provided or `derive_store_name`, never forced to `Temu`).
 - **Anti-Bot Challenge & WAF Detection**:
   - Inspects upstream HTTP status codes: HTTP 403 Forbidden, HTTP 429 Too Many Requests, and HTTP 503 Service Unavailable.
   - Scans HTML bodies (including `200 OK` responses) against [`CHALLENGE_SIGNATURES`](file:///home/src/wishenka/items/service.py#L40-L64):
@@ -751,6 +825,7 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
     - Qrator anti-bot shield: `qrator`, `qrator_jsid`, `qrator-js`.
     - Russian marketplace anti-bot and CAPTCHA screens (`WISHENKA-97`): `доступ ограничен`, `доступ временно ограничен`, `почти готово`, `проверка браузера`, `подтвердите, что запросы отправляли вы, а не робот`, `smartcaptcha`, `showcaptcha` (Yandex SmartCaptcha), `firewall-container` (Avito IP firewall), `antibot-challenge`, `ozon-captcha`, `fab_chlg` (Ozon / Wildberries / Megamarket).
     - AliExpress anti-bot pages (`WISHENKA-411`): `_____tmd_____` (punish page path and element id), `x5secdata` and `baxia-dialog`. These tokens come from general descriptions of AliExpress protection and were not confirmed against a real response (see *Known limitations of AliExpress support*).
+    - Temu (`WISHENKA-412`): **no Temu-specific signatures were added.** Temu protection is detected only by an HTTP `403`/`429`/`503` status or by the generic signatures above. A `200 OK` protection page without any known token is processed as a normal page and, because the raw `<title>` is used, yields a junk title with an empty price (see *Known limitations of Temu support*).
     - Amazon robot-check pages (`WISHENKA-410`): `validatecaptcha` (the `/errors/validateCaptcha` form), `api-services-support@amazon`, `enter the characters you see below` (English) and `introduce los caracteres` (Spanish). Matching is a case-insensitive substring search over the body.
   - Intercepts challenges (both on `403`/`429`/`503` and `200 OK` HTML challenge pages) and emits `item_preview_anti_bot` and `anti_bot_challenge_detected` logs (including `status_code=200` for `200 OK` challenges), returning an `ItemPreviewDTO` with `is_fallback=True`, `fallback_reason="anti_bot_challenge"`, `store_name`, and `title=classification.residual_text` (preventing challenge page `<title>` text from leaking into wish titles).
 - **Comprehensive Exception Trap**:
@@ -760,7 +835,7 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
   - Web cassette testbench errors ([`CassetteError`](file:///home/src/wishenka/items/exceptions.py#L71) / [`CassetteMissError`](file:///home/src/wishenka/items/exceptions.py#L75)): explicitly re-raised (`except CassetteError: raise`) so unrecorded requests in offline `REPLAY` mode fail immediately instead of being masked as `fallback_reason="http_error"`.
   - Other network / HTTP errors: `fallback_reason="http_error"`.
   - A truncated or uncleanable link never reaches these handlers: `fallback_reason="invalid_url"` (see *Rejected links* above).
-  - AliExpress product-link checks: `fallback_reason="not_a_product_link"` and `"redirected_off_product"` (see *AliExpress product-link checks* above).
+  - AliExpress and Temu product-link checks: `fallback_reason="not_a_product_link"` and `"redirected_off_product"` (see *Product-link checks* above).
 - Prevents unhandled 500 errors and ensures Telegram Mini App users always retain access to a functional manual wish entry form, with the residual title and sanitized URL when available.
 
 #### Pooled requests and preview cache
@@ -1082,7 +1157,7 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
     into an explicit non-network `PreviewTransportConfig`. Normal preview still validates DNS.
     Recording and refresh use a separate pinned direct path and reject custom recorder transports.
 - **Reference Marketplace Cassette Catalog (`tests/cassettes/marketplaces/`)**:
-  - Contains 14 reference YAML cassettes: 10 sanitized cassettes covering the top-5 Russian marketplaces and 4 synthetic cassettes (Amazon.es and AliExpress, 2 each), across two scenarios (`product` and `antibot`) for 7 stores:
+  - Contains 16 reference YAML cassettes: 10 sanitized cassettes covering the top-5 Russian marketplaces and 6 synthetic cassettes (Amazon.es, AliExpress and Temu, 2 each), across two scenarios (`product` and `antibot`) for 8 stores:
     - **Ozon**: `ozon_product.yaml` (`200 OK` JSON-LD `Product` + OpenGraph), `ozon_antibot.yaml` (`403 Forbidden` Cloudflare / «Доступ ограничен»).
     - **Wildberries**: `wildberries_product.yaml` (`200 OK` JSON-LD `@graph` + `AggregateOffer`), `wildberries_antibot.yaml` (`403 Forbidden` Qrator / `qrator_jsid` / «Проверка браузера»).
     - **Yandex Market**: `yandex_market_product.yaml` (`200 OK` OpenGraph + JSON-LD), `yandex_market_antibot.yaml` (`200 OK` Yandex SmartCaptcha `<title>Почти готово...</title>` / `smartcaptcha`).
@@ -1090,6 +1165,7 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
     - **Megamarket**: `megamarket_product.yaml` (`200 OK` JSON-LD `@graph` + `AggregateOffer`), `megamarket_antibot.yaml` (`503 Service Unavailable` DDoS-Guard / «Проверка браузера»).
     - **Amazon.es** (`WISHENKA-410`, synthetic): `amazon_es_product.yaml` (`200 OK`, request `https://www.amazon.es/dp/B0ABCD1234`, desktop markup with `#productTitle`, price block and `#landingImage`), `amazon_es_antibot.yaml` (`503 Service Unavailable` robot-check page with `/errors/validateCaptcha`). Both are hand-written, not recorded from the live site (header comment in each file), because real Amazon.es responses could not be captured. The `200 OK` captcha variant is built inline in `tests/test_amazon_es_support.py`, not stored as a cassette. Do not run `--mode refresh` on them blindly: a refresh replaces the synthetic content with whatever Amazon.es serves to the shared fetcher.
     - **AliExpress** (`WISHENKA-411`, synthetic): `aliexpress_product.yaml` (`200 OK`, request `https://www.aliexpress.com/item/1005005123456789.html?sku_id=12000032123456`, OpenGraph plus JSON-LD `Product` with `Offer` price `23.99` / `USD`), `aliexpress_antibot.yaml` (`403 Forbidden`, request `https://www.aliexpress.com/item/1005005123456789.html`, "Captcha Interception" page with an `x5secdata` token). Both are hand-written, not recorded from the live site (header comment in each file). The request URIs are the canonical form, because the preview service requests the canonical link and the cassette matches on the request URI. The `200 OK` challenge pages (`x5secdata`, `_____tmd_____`, `baxia-dialog`), the `503` page and all redirect cases are built inline in `tests/test_aliexpress_support.py`, not stored as cassettes. Do not run `--mode refresh` on them blindly; recording a real cassette from a dirty AliExpress link would also produce a URI the service never requests (see *Known limitations of AliExpress support*).
+    - **Temu** (`WISHENKA-412`, synthetic): `temu_product.yaml` (`200 OK`, request `https://www.temu.com/x-g-601099512345678.html?sku_id=17592186044416`, OpenGraph plus JSON-LD `Product` with `Offer` price `14.99` / `USD`), `temu_antibot.yaml` (`403 Forbidden`, request `https://www.temu.com/slug-g-601099512345678.html`). Both are hand-written, not recorded from the live site (header comment in each file; the real site is bot-protected). The request URIs are the canonical form, because the preview service requests the canonical link and the cassette matches on the request URI. All redirect, `200 OK` protection-page and preview-cache cases are built inline in `tests/test_temu_support.py`, not stored as cassettes. Do not run `--mode refresh` on them blindly; recording a real cassette from a dirty Temu link would also produce a URI the service never requests (see *Known limitations of Temu support*).
 - **CLI Audit & Recording Utility (`python -m wishenka.items.cassettes`)**:
   - `--verify` (or `--mode replay`): Verifies all `*.yaml` cassettes in `--cassettes-dir` offline through `ItemPreviewService.fetch_preview`, asserting that `product` cassettes resolve with `is_fallback=False` and `antibot` cassettes degrade gracefully with `is_fallback=True`.
   - `--mode record|refresh --url <url> --output <path>` records or refreshes a cassette
@@ -1790,7 +1866,7 @@ chain without network or global DNS-cache changes. Missing interactions raise `C
 CLI commands for offline cassette verification and controlled recording/refresh:
 
 ```bash
-# Verify all 14 reference marketplace cassettes offline (product + antibot for 7 stores)
+# Verify all 16 reference marketplace cassettes offline (product + antibot for 8 stores)
 python -m wishenka.items.cassettes --verify
 
 # Record or refresh a single marketplace cassette with automatic header/cookie/URI sanitization
@@ -1943,12 +2019,12 @@ All events are logged via structured extra dictionaries under logger names `"wis
 
 | Event Name | Level | Key Context Fields | Trigger Condition |
 | :--- | :---: | :--- | :--- |
-| `marketplace_url_cleaned` | `INFO` | `url_domain`, `removed_params_count`, `removed_keys` | Stripped marketing tracking parameters from URL before fetch. `url_domain` is `null` when no host can be determined. |
+| `marketplace_url_cleaned` | `INFO` | `url_domain`, `removed_params_count`, `removed_keys` | Stripped marketing tracking parameters from URL before fetch. `url_domain` is `null` when no host can be determined. The Temu rule (`WISHENKA-412`) logs it with the constant `url_domain="temu"`, the removed count and the removed key names only; the `goods_id` it keeps is not listed as removed. |
 | `marketplace_rule_matched` | `DEBUG` | `store_name`, `url_domain` | Target URL matched a registered marketplace rule. |
 | `amazon_fallback_applied` | `DEBUG` | `url_domain`, `filled_fields` (subset of `title`, `price`, `image`) | Amazon.es fallback layer ran for an Amazon.es page. Emitted on every Amazon.es extraction, with an empty `filled_fields` when nothing was filled. No values are logged. |
 | `amazon_price_ambiguous` | `DEBUG` | `candidates_count`, `is_range` | Amazon.es price skipped: several candidates or a single price range. Not emitted when there is no candidate. |
 | `amazon_fallback_skipped` | `WARNING` | — (traceback attached) | Unexpected exception inside the Amazon.es fallback; the layer is skipped and extraction continues. |
-| `strict_price_dropped` | `DEBUG` | `url_domain`, `reason` (`ambiguous_price` or `ambiguous_currency`) | Strict pricing (AliExpress, `WISHENKA-411`) emptied price and currency: several distinct offer prices, or a price without an explicit currency. No values are logged. |
+| `strict_price_dropped` | `DEBUG` | `url_domain`, `reason` (`ambiguous_price` or `ambiguous_currency`) | Strict pricing (AliExpress, `WISHENKA-411`; Temu, `WISHENKA-412`) emptied price and currency: several distinct offer prices, or a price without an explicit currency. No values are logged. |
 | `strict_list_price_ignored` | `DEBUG` | `url_domain`, `reason="list_price_ignored"` | Strict pricing removed a list, strikethrough, SRP or MSRP `priceSpecification` before reading the price. No values are logged. |
 | `marketplace_rules_loaded` | `INFO` | `rules_path`, `marketplaces_count`, `tracking_prefixes_count`, `tracking_keys_count`, `tracking_value_rules_count` | Initial external marketplace & tracking rules file loaded into active snapshot. |
 | `marketplace_rules_reloaded` | `INFO` | `rules_path`, `marketplaces_count`, `tracking_prefixes_count`, `tracking_keys_count`, `tracking_value_rules_count` | External marketplace & tracking rules file hot-reloaded after `stat` change. |
@@ -1967,8 +2043,8 @@ All events are logged via structured extra dictionaries under logger names `"wis
 | `metadata_stage_resolved` | `DEBUG` | `url_domain`, `parser_stage` (`json_ld`, `opengraph`) | Intermediate parsing stage successfully resolved fields. |
 | `metadata_extraction_completed` | `INFO` | `url_domain`, `duration_ms`, `has_title`, `has_price`, `has_image` | HTML extraction completed; fields resolved. |
 | `item_preview_anti_bot` | `WARNING` | `status_code`, `url_domain`, `input_type`, `duration_ms`, `fallback_reason` | Intercepted anti-bot gate (`403`, `429`, `503`, or `200 OK` HTML matching `CHALLENGE_SIGNATURES` including Russian marketplace anti-bot screens). |
-| `item_preview_non_product_link` | `INFO` | `url_domain`, `input_type`, `fallback_reason="not_a_product_link"` | AliExpress link on an in-scope host without a product id; returned before cache and network (`WISHENKA-411`). |
-| `item_preview_redirect_rejected` | `WARNING` | `url_domain`, `response_domain`, `input_type`, `fallback_reason="redirected_off_product"` | The final URL after redirects does not identify the same AliExpress product (`WISHENKA-411`). Domains only, no links or ids. |
+| `item_preview_non_product_link` | `INFO` | `url_domain`, `input_type`, `fallback_reason="not_a_product_link"` | AliExpress or Temu link on an in-scope host without a product id (for Temu also an unsafe slug); returned before cache and network (`WISHENKA-411`, `WISHENKA-412`). |
+| `item_preview_redirect_rejected` | `WARNING` | `url_domain`, `response_domain`, `input_type`, `fallback_reason="redirected_off_product"` | The final URL after redirects does not identify the same AliExpress or Temu product (`WISHENKA-411`, `WISHENKA-412`). Domains only, no links or ids. |
 | `anti_bot_challenge_detected` | `INFO` | `status_code`, `url_domain`, `input_type`, `duration_ms`, `fallback_reason` | Telemetry signal for anti-bot degradation monitoring (`status_code=200` on `200 OK` HTML challenges). |
 | `cassette_loaded` | `DEBUG` | `cassette_path`, `marketplace`, `scenario`, `interactions_count` | YAML cassette file loaded and parsed from disk. |
 | `cassette_saved` | `DEBUG` | `cassette_path`, `marketplace`, `scenario`, `interactions_count` | Sanitized YAML cassette persisted to disk. |
@@ -2160,6 +2236,12 @@ In accordance with security requirements:
 - **Cause**: `not_a_product_link`: the link is on one of the five in-scope hosts but has no `/item/<id>.html` or `/i/<id>.html` path with an id of 8 to 20 digits (home page, search, a short or very long id); no request was made. `redirected_off_product`: the request was redirected to a page whose product id differs from the source (home, login, `m.aliexpress.com`, the punish page, another product).
 - **Resolution**: Expected degradation. Ask the user for a full product link (`https://www.aliexpress.com/item/<id>.html`), or enter title and price manually. Short links (`a.aliexpress.com/...`) and `m.` links are out of scope ([WISHENKA-460](https://pypost.atlassian.net/browse/WISHENKA-460)).
 
+### 3c. Temu Link Is Not a Product Page or Redirects Away (`fallback_reason="not_a_product_link"` / `"redirected_off_product"`)
+
+- **Symptom**: A Temu link gives `is_fallback=True` with an empty price and the user's residual text as the title. `item_preview_non_product_link` (`INFO`) or `item_preview_redirect_rejected` (`WARNING`) is logged.
+- **Cause**: `not_a_product_link`: the link is on `temu.com` / `www.temu.com` but is not `/[<locale>/]<slug>-g-<id>.html` or `[/<locale>]/goods.html?goods_id=<id>` with an id of 8 to 20 ASCII digits (home page, search, short id, a locale outside `xx` / `xx-yy[y]`, a slug with unsafe characters, `..`, a malformed `%XX` or more than 200 characters); no request was made. `redirected_off_product`: the request was redirected to a page whose product id differs from the source, or to a host other than the two in scope (for example `m.temu.com`).
+- **Resolution**: Expected degradation. Ask the user for a full product link (`https://www.temu.com/<slug>-g-<id>.html`), or enter title and price manually. Links on other Temu hosts (`m.`, share and app-link hosts) are out of scope and keep the generic behavior (no Temu rule; the store name is what `derive_store_name` gives, the host after one leading `www.` is stripped, for example `m.temu.com`, and never `Temu`). Locale shapes outside the regex: [WISHENKA-464](https://pypost.atlassian.net/browse/WISHENKA-464).
+
 ### 4. Anti-Bot Challenge Fallbacks (Cloudflare / Qrator / WAF / Turnstile / SmartCaptcha / Avito Firewall / 200 OK & 403 / 503)
 - **Symptom**: `ItemPreviewDTO` returns with `is_fallback=True` and `fallback_reason="anti_bot_challenge"`.
 - **Cause**: The remote store (e.g. Ozon, Wildberries, Yandex Market, Avito, Megamarket) uses anti-scraping mitigation returning HTTP 403, 429, 503, or `200 OK` HTML/JavaScript challenge pages (`_cf_chl_opt`, `turnstile`, `qrator`, `ddos-guard`, `smartcaptcha`, `showcaptcha`, `firewall-container`, `доступ ограничен`, `почти готово`, `проверка браузера`).
@@ -2167,6 +2249,8 @@ In accordance with security requirements:
 - **Amazon.es**: Amazon answers automated requests with a robot-check page, either `503` or `200 OK` containing `/errors/validateCaptcha`. Both degrade to the fallback preview with the canonical `https://www.amazon.es/dp/<ASIN>` link and store name `Amazon`. A normal page whose body contains a broad signature (`waf`, `turnstile`, `access denied`) is also treated as a challenge; see *Known limitations of Amazon.es support*.
 
 - **AliExpress** (`WISHENKA-411`): `x5secdata`, `_____tmd_____` and `baxia-dialog` in a `200 OK` body, or a `403`/`429`/`503` status, degrade to the fallback preview with the canonical `https://www.aliexpress.com/item/<id>.html` link and store name `AliExpress`. The three tokens are unverified (see *Known limitations of AliExpress support*).
+
+- **Temu** (`WISHENKA-412`): `403`/`429`/`503` and the generic signatures degrade to the fallback preview with the canonical Temu link and store name `Temu`. No Temu-specific token exists, so a `200 OK` protection page without a known token (and without a redirect off the product) is processed as a normal page: the card gets a junk title and an empty price with `is_fallback=False`. Resolution: edit title and price manually; adding verified signatures requires a real captured response ([WISHENKA-455](https://pypost.atlassian.net/browse/WISHENKA-455), [WISHENKA-456](https://pypost.atlassian.net/browse/WISHENKA-456)).
 
 ### Cassette Miss During Offline Replay (`CassetteMissError`)
 - **Symptom**: Running marketplace cassette tests (`pytest tests/test_marketplace_cassettes.py` or `python -m wishenka.items.cassettes --verify`) raises `CassetteMissError: No recorded interaction for GET <uri> in cassette <path>` and logs `event="cassette_miss"`.
@@ -2203,11 +2287,27 @@ In accordance with security requirements:
 - **Shared with Amazon.es**: the broad `waf`/`turnstile`/`access denied` signatures ([WISHENKA-444](https://pypost.atlassian.net/browse/WISHENKA-444)), the price logged at `INFO` by `metadata_extraction_completed` ([WISHENKA-448](https://pypost.atlassian.net/browse/WISHENKA-448)), the lazy parser to marketplaces imports including `_lookup_rule` ([WISHENKA-450](https://pypost.atlassian.net/browse/WISHENKA-450)), repeated `get_rule` calls per request ([WISHENKA-451](https://pypost.atlassian.net/browse/WISHENKA-451)), hard-coded hosts, regexes and signatures ([WISHENKA-452](https://pypost.atlassian.net/browse/WISHENKA-452)), and cassette tooling using the generic `clean_url` ([WISHENKA-453](https://pypost.atlassian.net/browse/WISHENKA-453)).
 - **Tests**: `tests/test_aliexpress_support.py` (offline, module-level `pytest.mark.timeout(15)`) covers hosts, canonical forms, strict pricing, store name, service wiring, redirects, anti-bot (inline `200 OK` and `503` cases), the cassettes, compatibility guards for other stores and the log events.
 
+### 5d. Known limitations of Temu support (`WISHENKA-412`)
+- **Unverified link assumptions; manual live check before release**: no real Temu link or response was captured (the site is bot-protected). Three assumptions are not verified: that `sku_id` is the variant key (the rule keeps only numeric `sku_id` / `skuId`), that the locale segment looks like `xx` or `xx-yy[y]` (and is safe to drop from the slug form), and that `goods.html?goods_id=<id>` resolves to the product. Before release, check manually (real browser or a captured response, outside CI) that a cleaned slug link opens the product, that `sku_id` selects the variant and that the `goods.html` link resolves. Tracked in [WISHENKA-463](https://pypost.atlassian.net/browse/WISHENKA-463).
+- **Locale shapes outside the regex degrade to manual entry**: a locale such as `zh-hans`, nested segments or an FQDN host (`temu.com.`) is not a product link. Tracked in [WISHENKA-464](https://pypost.atlassian.net/browse/WISHENKA-464).
+- **Different slugs for one id do not collapse**: the user's slug is kept, so two links to the same product with different slugs give two canonical strings (they have the same `product_identity`). The kept slug was chosen over rewriting to an empty-slug `/-g-<id>.html`, which is unverified and could become a dead link.
+- **No Temu anti-bot signatures; junk title; no markup fallback**: see the Temu bullet in section 6 (anti-bot). A `200 OK` protection page without a known token gives a junk raw `<title>` and an empty price, and there is no Temu selector or embedded-JSON layer (the raw `<title>` is suppressed only for Amazon.es). Tracked in [WISHENKA-456](https://pypost.atlassian.net/browse/WISHENKA-456); the signature exposure is shared with [WISHENKA-455](https://pypost.atlassian.net/browse/WISHENKA-455) (tokens added for AliExpress only) and [WISHENKA-444](https://pypost.atlassian.net/browse/WISHENKA-444).
+- **Off-list redirect target is fetched**: the identity check runs after the redirect chain is read, and the HTTP error branch (`403`/`429`/`503` after a redirect) has no identity check. Tracked in [WISHENKA-457](https://pypost.atlassian.net/browse/WISHENKA-457).
+- **Strict pricing only for AliExpress and Temu**: other stores keep the `$`/`¥` guess. Tracked in [WISHENKA-458](https://pypost.atlassian.net/browse/WISHENKA-458).
+- **`currency` null and default currency in the form**: same behavior as AliExpress (see 5c). Tracked in [WISHENKA-459](https://pypost.atlassian.net/browse/WISHENKA-459).
+- **Input-validation defects in the committed AliExpress and Amazon.es canonicalizers**: they use `\d` and `$`, so non-ASCII digits and a trailing `%0A` can pass, and the Amazon.es `th` / `psc` values are not validated. `TemuRule` is not affected (it uses `[0-9]`, `fullmatch` and `\Z`). Tracked in [WISHENKA-462](https://pypost.atlassian.net/browse/WISHENKA-462).
+- **Shared helper duplication**: matching, host check, variant loop and the cleaned-event log are repeated in the three rules. Tracked in [WISHENKA-465](https://pypost.atlassian.net/browse/WISHENKA-465).
+- **Test gaps**: the same set as for AliExpress (junk-title shell page, redirect followed by `403`/`429`/`503`, locale shapes, no real response). Tracked in [WISHENKA-461](https://pypost.atlassian.net/browse/WISHENKA-461).
+- **Shared with the other built-in rules**: the broad `waf`/`turnstile`/`access denied` signatures ([WISHENKA-444](https://pypost.atlassian.net/browse/WISHENKA-444)), the price logged at `INFO` by `metadata_extraction_completed` ([WISHENKA-448](https://pypost.atlassian.net/browse/WISHENKA-448)), the lazy parser to marketplaces imports including `_lookup_rule` ([WISHENKA-450](https://pypost.atlassian.net/browse/WISHENKA-450)), repeated `get_rule` calls per request ([WISHENKA-451](https://pypost.atlassian.net/browse/WISHENKA-451)), hard-coded hosts, regexes and signatures ([WISHENKA-452](https://pypost.atlassian.net/browse/WISHENKA-452)), and cassette tooling using the generic `clean_url` ([WISHENKA-453](https://pypost.atlassian.net/browse/WISHENKA-453)); the last one matters for Temu cassettes, because a real cassette recorded from a dirty link would not match the canonical URI the service requests.
+- **Synthetic fixtures and request headers**: both Temu cassettes are hand-written; the shared fetcher sends an iPhone User-Agent and `Accept-Language: ru-RU`, which may change the layout, language and currency served. See [WISHENKA-445](https://pypost.atlassian.net/browse/WISHENKA-445).
+- **Tests**: `tests/test_temu_support.py` (offline) covers hosts, accepted inputs, canonical forms, the safe-slug rule, ASCII-digit hardening, strict pricing, store name, service wiring, redirects, anti-bot (inline cases), the cache path, the cassettes, compatibility guards for other stores and the log events.
+
 ### 6. Unresolved Product Pricing (`price` is `None`)
 - **Symptom**: Product title and store name are extracted, but `price` is returned as `None`.
 - **Cause**: The remote HTML document loads prices dynamically via client-side JavaScript or hides them in shadow DOM components without standard Schema.org JSON-LD, OpenGraph, or Microdata markup.
 - **Amazon.es**: the price is intentionally left empty when the page shows several prices or a price range (event `amazon_price_ambiguous`).
 - **AliExpress**: price and currency are intentionally both empty when the page shows several distinct prices or a price without an explicit currency (events `strict_price_dropped`, `strict_list_price_ignored`; enable `DEBUG` for `wishenka.items.parser`). A bare `$` or `¥` is not treated as a currency.
+- **Temu** (`WISHENKA-412`): the same strict policy as AliExpress (price and currency both empty for several distinct prices or a price without an explicit currency; same events and `DEBUG` hint). Without any markup the price is also empty (no Temu fallback layer).
 - **Resolution**: The user can specify the price manually in the wish creation form. For high-volume stores without server-rendered markup, add store-specific JSON extraction to `wishenka.items.marketplaces`.
 
 ### 7. Upstream Timeout Handling
