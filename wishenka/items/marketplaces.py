@@ -2,9 +2,12 @@
 
 import logging
 import re
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 from urllib.parse import (
+    ParseResult,
+    SplitResult,
     parse_qsl,
     unquote_plus,
     unquote_to_bytes,
@@ -120,6 +123,10 @@ class BaseMarketplaceRule:
     strict_offer_currencies: bool = False
     # When True extracted offer pricing must be bound to the requested product.
     require_bound_offer: bool = False
+    # When True matches() checks exact membership in domains without subdomain fallback.
+    exact_domain_match: bool = False
+    # When set, matches_host() and _parse_allowed_url() restrict raw hosts to this set.
+    allowed_hosts: frozenset[str] | None = None
 
     def accepts_url(self, url: str) -> bool:
         """Allow rules to reject an otherwise matching URL authority."""
@@ -127,7 +134,9 @@ class BaseMarketplaceRule:
 
     def matches_host(self, host: str) -> bool:
         """Check the raw host (with ``www.``) of the link; by default every host is accepted."""
-        return True
+        if self.allowed_hosts is None:
+            return True
+        return host.lower().strip() in self.allowed_hosts
 
     def product_identity(self, url: str) -> str | None:
         """Return a product identifier for the link, or None (default: unsupported)."""
@@ -142,7 +151,98 @@ class BaseMarketplaceRule:
             clean = clean[4:]
         if clean in self.domains:
             return True
+        if self.exact_domain_match:
+            return False
         return any(clean.endswith("." + d) for d in self.domains)
+
+    def _parse_allowed_url(
+        self,
+        url: str,
+        *,
+        parse_fn: Callable[[str], SplitResult | ParseResult] = urlsplit,
+    ) -> SplitResult | ParseResult | None:
+        """Parse URL, validate port and userinfo, and verify host against allowed_hosts."""
+        try:
+            parts = parse_fn((url or "").strip())
+            host = (parts.hostname or "").lower()
+            _ = parts.port  # raises ValueError on a malformed port
+        except ValueError:
+            return None
+        if parts.username or parts.password:
+            return None
+        if self.allowed_hosts is not None and host not in self.allowed_hosts:
+            return None
+        return parts
+
+    def _filter_variant_params(
+        self,
+        query: Sequence[tuple[str, str]],
+        *,
+        variant_keys: tuple[str, ...],
+        canonical_key: str | None = None,
+        value_validator: Callable[[str], object] | None = None,
+        dedup_as_removed: bool = True,
+        skip_once: tuple[str, str] | None = None,
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        """Filter query parameters to retained variant params and removed key names."""
+        if canonical_key is None:
+            selected: dict[str, str] = {}
+            removed: list[str] = []
+            for key, val in query:
+                key_lower = key.lower()
+                if (
+                    key_lower in variant_keys
+                    and key_lower not in selected
+                    and (value_validator is None or value_validator(val))
+                ):
+                    selected[key_lower] = val
+                    continue
+                if not dedup_as_removed and key_lower in selected:
+                    continue
+                removed.append(key)
+            kept = [(k, selected[k]) for k in variant_keys if k in selected]
+            return kept, removed
+
+        chosen: str | None = None
+        removed_canonical: list[str] = []
+        skipped = skip_once is None
+        for key, val in query:
+            key_lower = key.lower()
+            if (
+                chosen is None
+                and key_lower in variant_keys
+                and (value_validator is None or value_validator(val))
+            ):
+                chosen = val
+            elif not skipped and (key_lower, val) == skip_once:
+                skipped = True
+            else:
+                removed_canonical.append(key)
+        kept = [(canonical_key, chosen)] if chosen is not None else []
+        return kept, removed_canonical
+
+    def _log_url_cleaned(
+        self,
+        removed: Sequence[str],
+        *,
+        url_domain: str,
+        label: str | None = None,
+    ) -> None:
+        """Emit the marketplace_url_cleaned info log when parameters were removed."""
+        if not removed:
+            return
+        removed_list = list(removed)
+        logger.info(
+            "Cleaned %d parameter(s) from %s URL",
+            len(removed_list),
+            label or self.store_name,
+            extra={
+                "event": "marketplace_url_cleaned",
+                "url_domain": url_domain,
+                "removed_params_count": len(removed_list),
+                "removed_keys": removed_list,
+            },
+        )
 
     def clean_url(self, url: str) -> str:
         """Strip tracking parameters using general clean_url utility."""
@@ -227,51 +327,27 @@ class AmazonEsRule(BaseMarketplaceRule):
     store_name: str = "Amazon"
     store_icon_url: str | None = None
     store_name_overrides_page: bool = True
-
-    def matches(self, domain: str) -> bool:
-        """Match only amazon.es and www.amazon.es; subdomains are out of scope."""
-        if not domain:
-            return False
-        clean = domain.lower().strip()
-        if clean.startswith("www."):
-            clean = clean[4:]
-        return clean == "amazon.es"
+    exact_domain_match: bool = True
+    allowed_hosts: frozenset[str] | None = _AMAZON_ES_HOSTS
 
     def clean_url(self, url: str) -> str:
         """Reduce a product link to https://www.amazon.es/dp/<ASIN> plus th/psc variant params."""
-        try:
-            parts = urlsplit((url or "").strip())
-            host = (parts.hostname or "").lower()
-            _ = parts.port  # raises ValueError on a malformed port -> generic cleanup
-            if host not in _AMAZON_ES_HOSTS or parts.username or parts.password:
-                return super().clean_url(url)
-            match = _AMAZON_PRODUCT_PATH_RE.match(parts.path)
-            if match is None:
-                return super().clean_url(url)
-            query = parse_qsl(parts.query, keep_blank_values=True)
-        except ValueError:
+        parts = self._parse_allowed_url(url)
+        if parts is None:
             return super().clean_url(url)
-
-        variant: dict[str, str] = {}
-        for key, val in query:
-            if key.lower() in _AMAZON_VARIANT_KEYS and key.lower() not in variant:
-                variant[key.lower()] = val
-        kept = [(k, variant[k]) for k in _AMAZON_VARIANT_KEYS if k in variant]
-        removed = [key for key, _ in query if key.lower() not in variant]
+        match = _AMAZON_PRODUCT_PATH_RE.match(parts.path)
+        if match is None:
+            return super().clean_url(url)
+        query = parse_qsl(parts.query, keep_blank_values=True)
+        kept, removed = self._filter_variant_params(
+            query,
+            variant_keys=_AMAZON_VARIANT_KEYS,
+            dedup_as_removed=False,
+        )
         result = urlunsplit(
             ("https", "www.amazon.es", f"/dp/{match.group('asin')}", urlencode(kept), "")
         )
-        if removed:
-            logger.info(
-                "Cleaned %d parameter(s) from Amazon.es URL",
-                len(removed),
-                extra={
-                    "event": "marketplace_url_cleaned",
-                    "url_domain": "amazon.es",
-                    "removed_params_count": len(removed),
-                    "removed_keys": removed,
-                },
-            )
+        self._log_url_cleaned(removed, url_domain="amazon.es", label="Amazon.es")
         return result
 
 
@@ -300,70 +376,47 @@ class AliExpressRule(BaseMarketplaceRule):
     store_name_overrides_page: bool = True
     strict_pricing: bool = True
     requires_product_url: bool = True
+    exact_domain_match: bool = True
+    allowed_hosts: frozenset[str] | None = _ALIEXPRESS_HOSTS
 
-    def matches(self, domain: str) -> bool:
-        """Match the listed domains exactly (after stripping ``www.``); no other subdomains."""
-        if not domain:
-            return False
-        clean = domain.lower().strip()
-        if clean.startswith("www."):
-            clean = clean[4:]
-        return clean in self.domains
-
-    def matches_host(self, host: str) -> bool:
-        """Accept only the five in-scope raw hosts."""
-        return host.lower().strip() in _ALIEXPRESS_HOSTS
+    def _identify(self, url: str) -> tuple[str, str] | None:
+        """Return (product id, raw query) for an in-scope product link, else None."""
+        parts = self._parse_allowed_url(url)
+        if parts is None:
+            return None
+        match = _ALIEXPRESS_PRODUCT_PATH_RE.match(parts.path)
+        if match is None:
+            return None
+        return match.group("pid"), parts.query
 
     def product_identity(self, url: str) -> str | None:
         """Return the numeric product id of an in-scope product link, else None."""
-        try:
-            parts = urlsplit((url or "").strip())
-            host = (parts.hostname or "").lower()
-            _ = parts.port  # raises ValueError on a malformed port
-        except ValueError:
-            return None
-        if host not in _ALIEXPRESS_HOSTS or parts.username or parts.password:
-            return None
-        match = _ALIEXPRESS_PRODUCT_PATH_RE.match(parts.path)
-        return match.group("pid") if match else None
+        found = self._identify(url)
+        return found[0] if found else None
 
     def clean_url(self, url: str) -> str:
         """Reduce a product link to https://www.aliexpress.com/item/<id>.html[?sku_id=<n>]."""
-        pid = self.product_identity(url)
-        if pid is None:
+        found = self._identify(url)
+        if found is None:
             return super().clean_url(url)
-        query = parse_qsl(urlsplit(url.strip()).query, keep_blank_values=True)
-        sku: str | None = None
-        removed: list[str] = []
-        for key, val in query:
-            if (
-                sku is None
-                and key.lower() in _ALIEXPRESS_VARIANT_KEYS
-                and _ALIEXPRESS_VARIANT_VALUE_RE.match(val)
-            ):
-                sku = val
-            else:
-                removed.append(key)
+        pid, raw_query = found
+        query = parse_qsl(raw_query, keep_blank_values=True)
+        kept, removed = self._filter_variant_params(
+            query,
+            variant_keys=_ALIEXPRESS_VARIANT_KEYS,
+            canonical_key="sku_id",
+            value_validator=_ALIEXPRESS_VARIANT_VALUE_RE.match,
+        )
         result = urlunsplit(
             (
                 "https",
                 "www.aliexpress.com",
                 f"/item/{pid}.html",
-                urlencode([("sku_id", sku)]) if sku else "",
+                urlencode(kept) if kept else "",
                 "",
             )
         )
-        if removed:
-            logger.info(
-                "Cleaned %d parameter(s) from AliExpress URL",
-                len(removed),
-                extra={
-                    "event": "marketplace_url_cleaned",
-                    "url_domain": "aliexpress",
-                    "removed_params_count": len(removed),
-                    "removed_keys": removed,
-                },
-            )
+        self._log_url_cleaned(removed, url_domain="aliexpress")
         return result
 
 
@@ -426,43 +479,27 @@ class TemuRule(BaseMarketplaceRule):
     store_name_overrides_page: bool = True
     strict_pricing: bool = True
     requires_product_url: bool = True
+    exact_domain_match: bool = True
+    allowed_hosts: frozenset[str] | None = _TEMU_HOSTS
 
-    def matches(self, domain: str) -> bool:
-        """Match only temu.com and www.temu.com; other subdomains are out of scope."""
-        if not domain:
-            return False
-        clean = domain.lower().strip()
-        if clean.startswith("www."):
-            clean = clean[4:]
-        return clean in self.domains
-
-    def matches_host(self, host: str) -> bool:
-        """Accept only the two in-scope raw hosts."""
-        return host.lower().strip() in _TEMU_HOSTS
-
-    def _identify(self, url: str) -> tuple[str, str | None] | None:
-        """Return (product id, slug or None) for an in-scope product link.
+    def _identify(self, url: str) -> tuple[str, str | None, list[tuple[str, str]]] | None:
+        """Return (product id, slug or None, query) for an in-scope product link.
 
         The slug is the safe user slug (possibly empty) for the slug form and None for the
         ``goods.html?goods_id=`` form. Returns None for anything else, including unsafe slugs.
         """
-        try:
-            parts = urlparse((url or "").strip())
-            host = (parts.hostname or "").lower()
-            _ = parts.port  # raises ValueError on a malformed port
-            query = parse_qsl(parts.query, keep_blank_values=True)
-        except ValueError:
+        parts = self._parse_allowed_url(url, parse_fn=urlparse)
+        if parts is None:
             return None
-        if host not in _TEMU_HOSTS or parts.username or parts.password:
-            return None
+        query = parse_qsl(parts.query, keep_blank_values=True)
         match = _TEMU_SLUG_PATH_RE.match(parts.path)
         if match:
             slug = match.group("slug")
-            return (match.group("pid"), slug) if _temu_slug_is_safe(slug) else None
+            return (match.group("pid"), slug, query) if _temu_slug_is_safe(slug) else None
         if _TEMU_GOODS_PATH_RE.match(parts.path):
             for key, val in query:
                 if key.lower() == "goods_id" and _TEMU_GOODS_ID_RE.fullmatch(val):
-                    return val, None
+                    return val, None, query
         return None
 
     def product_identity(self, url: str) -> str | None:
@@ -483,42 +520,22 @@ class TemuRule(BaseMarketplaceRule):
         found = self._identify(url)
         if found is None:
             return super().clean_url(url)
-        pid, slug = found
-        query = parse_qsl(urlparse(url.strip()).query, keep_blank_values=True)
-        sku: str | None = None
-        removed: list[str] = []
-        id_used = slug is not None  # the slug form has no goods_id to keep
-        for key, val in query:
-            if (
-                sku is None
-                and key.lower() in _TEMU_VARIANT_KEYS
-                and _TEMU_VARIANT_VALUE_RE.fullmatch(val)
-            ):
-                sku = val
-            elif not id_used and key.lower() == "goods_id" and val == pid:
-                id_used = True
-            else:
-                removed.append(key)
+        pid, slug, query = found
+        kept, removed = self._filter_variant_params(
+            query,
+            variant_keys=_TEMU_VARIANT_KEYS,
+            canonical_key="sku_id",
+            value_validator=_TEMU_VARIANT_VALUE_RE.fullmatch,
+            skip_once=("goods_id", pid) if slug is None else None,
+        )
         if slug is None:
             path = "/goods.html"
-            pairs = [("goods_id", pid)]
+            pairs = [("goods_id", pid), *kept]
         else:
             path = f"/{slug}-g-{pid}.html"
-            pairs = []
-        if sku:
-            pairs.append(("sku_id", sku))
+            pairs = kept
         result = urlunsplit(("https", "www.temu.com", path, urlencode(pairs), ""))
-        if removed:
-            logger.info(
-                "Cleaned %d parameter(s) from Temu URL",
-                len(removed),
-                extra={
-                    "event": "marketplace_url_cleaned",
-                    "url_domain": "temu",
-                    "removed_params_count": len(removed),
-                    "removed_keys": removed,
-                },
-            )
+        self._log_url_cleaned(removed, url_domain="temu")
         return result
 
 
@@ -539,12 +556,8 @@ class MiraviaRule(BaseMarketplaceRule):
     strict_offer_currencies = True
     require_bound_offer = True
     requires_product_url = True
-
-    def matches(self, domain: str) -> bool:
-        return domain.lower().strip().removeprefix("www.") == "miravia.es"
-
-    def matches_host(self, host: str) -> bool:
-        return host.lower().strip() in _MIRAVIA_HOSTS
+    exact_domain_match: bool = True
+    allowed_hosts: frozenset[str] | None = _MIRAVIA_HOSTS
 
     def accepts_url(self, url: str) -> bool:
         if "://" not in url:
@@ -555,7 +568,7 @@ class MiraviaRule(BaseMarketplaceRule):
         except ValueError:
             return False
 
-    def _identify(self, url: str) -> tuple[str, list[str], list[str]] | None:
+    def _identify(self, url: str) -> tuple[str, SplitResult, list[str], list[str]] | None:
         raw = url or ""
         if len(raw) > 4096 or not re.fullmatch(r"[\x21-\x7e]+", raw):
             return None
@@ -595,7 +608,7 @@ class MiraviaRule(BaseMarketplaceRule):
         if sum(map(len, kept)) > 2048:
             return None
         identity = repr((match.group(1), match.group(2), tuple(kept), parts.fragment))
-        return identity, kept, removed
+        return identity, parts, kept, removed
 
     def product_identity(self, url: str) -> str | None:
         found = self._identify(url)
@@ -605,19 +618,8 @@ class MiraviaRule(BaseMarketplaceRule):
         found = self._identify(url)
         if found is None:
             return url
-        _, kept, removed = found
-        parts = urlsplit(url)
-        if removed:
-            logger.info(
-                "Cleaned %d parameter(s) from Miravia URL",
-                len(removed),
-                extra={
-                    "event": "marketplace_url_cleaned",
-                    "url_domain": "miravia",
-                    "removed_params_count": len(removed),
-                    "removed_keys": removed,
-                },
-            )
+        _, parts, kept, removed = found
+        self._log_url_cleaned(removed, url_domain="miravia")
         return urlunsplit(
             (parts.scheme, parts.netloc.lower(), parts.path, "&".join(kept), parts.fragment)
         )

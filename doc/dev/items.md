@@ -222,9 +222,43 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - `accepts_url(url: str) -> bool`: allows rules to reject an otherwise matching URL authority
       (such as hosts with ports or credentials). The default returns `True`.
     - `matches_host(host: str) -> bool`: checks the raw host as written, with `www.` kept.
-      The default accepts every host.
+      The default accepts every host unless `allowed_hosts` is set.
     - `product_identity(url: str) -> str | None`: returns a product identifier for the link. The
       default returns `None` (unsupported).
+    - **Declarative host/domain flags & shared protected helpers (`WISHENKA-465`)**:
+      - `exact_domain_match: bool = False`: when `True`, `matches(domain)` checks exact membership
+        in `domains` (after stripping one leading `www.`) without subdomain fallback
+        (`domain.endswith("." + d)`).
+      - `allowed_hosts: frozenset[str] | None = None`: when set, `matches_host(host)` and
+        `_parse_allowed_url()` restrict lowercased raw hosts to this set.
+      - `_parse_allowed_url(url: str, *, parse_fn=urlsplit) -> SplitResult | ParseResult | None`:
+        parses the stripped URL, validates the port (catching `ValueError` on malformed ports),
+        rejects URLs with userinfo (`username` or `password`), and verifies `parts.hostname`
+        against `allowed_hosts` when configured.
+      - `_filter_variant_params(query, *, variant_keys, canonical_key=None, value_validator=None, dedup_as_removed=True, skip_once=None) -> tuple[list[tuple[str, str]], list[str]]`:
+        filters parsed query tuples into retained variant parameters and removed key names. Supports
+        both multi-key preservation (`canonical_key=None`, preserving `variant_keys` order;
+        `dedup_as_removed` controls whether duplicate variant keys are counted as removed) and
+        single-key canonicalization (`canonical_key` set, e.g. `"sku_id"`, with optional
+        `value_validator` and `skip_once` to keep a non-variant parameter such as
+        `("goods_id", pid)` out of `removed`).
+      - `_log_url_cleaned(removed, *, url_domain: str, label: str | None = None) -> None`: emits
+        the `marketplace_url_cleaned` `INFO` log with `removed_params_count` and `removed_keys`
+        when `removed` is non-empty (using `label or self.store_name` in the log message).
+    - **Single-pass `_identify` -> `clean_url` pattern (`WISHENKA-465`)**:
+      - `AmazonEsRule`, `AliExpressRule`, `TemuRule`, and `MiraviaRule` all declare
+        `exact_domain_match = True` and `allowed_hosts` (`_AMAZON_ES_HOSTS`, `_ALIEXPRESS_HOSTS`,
+        `_TEMU_HOSTS`, `_MIRAVIA_HOSTS`).
+      - `AmazonEsRule.clean_url` delegates authority/host validation, `th`/`psc` variant filtering
+        (`dedup_as_removed=False`), and logging to `_parse_allowed_url`, `_filter_variant_params`,
+        and `_log_url_cleaned`.
+      - `AliExpressRule`, `TemuRule`, and `MiraviaRule` each implement a single-pass
+        `_identify(url)` helper returning the parsed product identity together with the query/path
+        state so both `product_identity(url)` and `clean_url(url)` perform one parse and validation
+        pass (`AliExpressRule` and `TemuRule` also use `_parse_allowed_url`,
+        `_filter_variant_params`, and `_log_url_cleaned`; `MiraviaRule` uses `_log_url_cleaned` and
+        still shares `_temu_slug_is_safe` with `TemuRule`, tracked for renaming in
+        `WISHENKA-471`).
     - The service reads these through `isinstance(rule, BaseMarketplaceRule)`, so a rule object
       that is not a `BaseMarketplaceRule` subclass never triggers the product-link checks.
 - **Configured & Standard Marketplace Rules**:
@@ -2397,7 +2431,7 @@ In accordance with security requirements:
 - **Strict pricing only for AliExpress and Temu**: other stores keep the `$`/`¥` guess. Tracked in [WISHENKA-458](https://pypost.atlassian.net/browse/WISHENKA-458).
 - **`currency` null and default currency in the form**: same behavior as AliExpress (see 5c). Tracked in [WISHENKA-459](https://pypost.atlassian.net/browse/WISHENKA-459).
 - **Input-validation defects in the committed AliExpress and Amazon.es canonicalizers**: they use `\d` and `$`, so non-ASCII digits and a trailing `%0A` can pass, and the Amazon.es `th` / `psc` values are not validated. `TemuRule` is not affected (it uses `[0-9]`, `fullmatch` and `\Z`). Tracked in [WISHENKA-462](https://pypost.atlassian.net/browse/WISHENKA-462).
-- **Shared helper duplication**: matching, host check, variant loop and the cleaned-event log are repeated in the three rules. Tracked in [WISHENKA-465](https://pypost.atlassian.net/browse/WISHENKA-465).
+- **Shared helper duplication**: resolved in [WISHENKA-465](https://pypost.atlassian.net/browse/WISHENKA-465) via `BaseMarketplaceRule` declarative flags (`exact_domain_match`, `allowed_hosts`), shared protected helpers (`_parse_allowed_url`, `_filter_variant_params`, `_log_url_cleaned`), and single-pass `_identify` -> `clean_url` across `AmazonEsRule`, `AliExpressRule`, `TemuRule`, and `MiraviaRule` (remaining `_temu_slug_is_safe` rename tracked in [WISHENKA-471](https://pypost.atlassian.net/browse/WISHENKA-471)).
 - **Test gaps**: the same set as for AliExpress (junk-title shell page, redirect followed by `403`/`429`/`503`, locale shapes, no real response). Tracked in [WISHENKA-461](https://pypost.atlassian.net/browse/WISHENKA-461).
 - **Shared with the other built-in rules**: the broad `waf`/`turnstile`/`access denied` signatures ([WISHENKA-444](https://pypost.atlassian.net/browse/WISHENKA-444)), the price logged at `INFO` by `metadata_extraction_completed` ([WISHENKA-448](https://pypost.atlassian.net/browse/WISHENKA-448)), the lazy parser to marketplaces imports including `_lookup_rule` ([WISHENKA-450](https://pypost.atlassian.net/browse/WISHENKA-450)), repeated `get_rule` calls per request ([WISHENKA-451](https://pypost.atlassian.net/browse/WISHENKA-451)), hard-coded hosts, regexes and signatures ([WISHENKA-452](https://pypost.atlassian.net/browse/WISHENKA-452)), and cassette tooling using the generic `clean_url` ([WISHENKA-453](https://pypost.atlassian.net/browse/WISHENKA-453)); the last one matters for Temu cassettes, because a real cassette recorded from a dirty link would not match the canonical URI the service requests.
 - **Synthetic fixtures and request headers**: both Temu cassettes are hand-written; the shared fetcher sends an iPhone User-Agent and `Accept-Language: ru-RU`, which may change the layout, language and currency served. See [WISHENKA-445](https://pypost.atlassian.net/browse/WISHENKA-445).
@@ -2409,7 +2443,7 @@ In accordance with security requirements:
 - **Conservative bound-offer price rejection**: `_bound_offer_price` drops price and currency whenever the cleaned URL has any query string or fragment, on `AggregateOffer` or OG/Microdata-only pages, when `Offer.url != base_url`, or on 3-decimal-digit strings (`"1.234"`, `"12,345 €"`). Tracked in [WISHENKA-468](https://pypost.atlassian.net/browse/WISHENKA-468).
 - **No Miravia anti-bot signatures; junk title possible**: no Miravia-specific tokens were added to `CHALLENGE_SIGNATURES` ([WISHENKA-444](https://pypost.atlassian.net/browse/WISHENKA-444), [WISHENKA-445](https://pypost.atlassian.net/browse/WISHENKA-445), [WISHENKA-455](https://pypost.atlassian.net/browse/WISHENKA-455), [WISHENKA-456](https://pypost.atlassian.net/browse/WISHENKA-456)).
 - **Non-canonicalized host/scheme/locale/slug variants and generic fallback**: `miravia.es` vs `www.miravia.es`, `http` vs `https`, locale prefixes, and differing slugs for the same `-i<id>` are preserved verbatim; URLs with ports, credentials, `> 3` path segments, or non-allowlisted query characters fall back to generic handling or `not_a_product_link`. Tracked in [WISHENKA-470](https://pypost.atlassian.net/browse/WISHENKA-470).
-- **Cross-rule helper dependency**: `MiraviaRule._identify` reuses `TemuRule`'s private `_temu_slug_is_safe` helper. Tracked in [WISHENKA-465](https://pypost.atlassian.net/browse/WISHENKA-465).
+- **Cross-rule helper dependency**: `MiraviaRule._identify` reuses `TemuRule`'s private `_temu_slug_is_safe` helper (shared helper extraction completed in [WISHENKA-465](https://pypost.atlassian.net/browse/WISHENKA-465); renaming `_temu_slug_is_safe` to a store-agnostic helper is tracked in [WISHENKA-471](https://pypost.atlassian.net/browse/WISHENKA-471)).
 - **Coupling of `strict_number_format` / `strict_offer_currencies` to `require_bound_offer`**: in `HtmlMetadataExtractor.extract`, `_bound_offer_price` / `_bound_price_value` only run when `require_bound_offer=True`; enabling `strict_number_format` or `strict_offer_currencies` alone does not enforce them yet. Tracked in [WISHENKA-469](https://pypost.atlassian.net/browse/WISHENKA-469).
 - **Shared marketplace debt**: off-list redirect target body download ([WISHENKA-457](https://pypost.atlassian.net/browse/WISHENKA-457)), opt-in strict pricing ([WISHENKA-458](https://pypost.atlassian.net/browse/WISHENKA-458)), non-Miravia degraded DTO `RUB` defaults ([WISHENKA-459](https://pypost.atlassian.net/browse/WISHENKA-459)), and AliExpress/Amazon.es input validation ([WISHENKA-462](https://pypost.atlassian.net/browse/WISHENKA-462)).
 - **Tests**: `tests/test_miravia_support.py` (`pytest.mark.timeout(15)`) and `tests/test_miravia_currency_repro.py` (`pytest.mark.timeout(30)`) cover Miravia URL recognition, denylist cleaning, bound-offer strict pricing, nullable currency propagation, API/web/bot empty-currency handling, and compatibility guards.
