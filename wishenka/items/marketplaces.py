@@ -856,6 +856,91 @@ class PcComponentesRule(BaseMarketplaceRule):
         return result
 
 
+_MEDIAMARKT_HOSTS = frozenset({"mediamarkt.es", "www.mediamarkt.es"})
+_MEDIAMARKT_PRODUCT_RE = re.compile(r"^(?:[A-Za-z0-9_.~%-]+-)?(?P<id>[0-9]{5,20})\.html\Z")
+_MEDIAMARKT_VARIANT_KEYS = (
+    "offerid",
+    "offer_id",
+    "offer",
+    "sellerid",
+    "seller_id",
+    "seller",
+    "sku",
+    "sku_id",
+    "model",
+    "variant",
+    "color",
+    "size",
+    "capacity",
+    "id",
+)
+_MEDIAMARKT_VARIANT_VAL_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+class MediaMarktRule(BaseMarketplaceRule):
+    """Product recognition and tracking cleanup for MediaMarkt."""
+
+    domains: tuple[str, ...] = ("mediamarkt.es",)
+    store_name: str = "MediaMarkt"
+    store_icon_url: str | None = None
+    store_name_overrides_page: bool = True
+    strict_pricing: bool = True
+    requires_product_url: bool = True
+    exact_domain_match: bool = True
+    allowed_hosts: frozenset[str] | None = _MEDIAMARKT_HOSTS
+
+    def _identify(self, url: str) -> tuple[str, str, list[tuple[str, str]]] | None:
+        """Return (product id, normalized path, query tuples) for an in-scope product link."""
+        parsed = _parse_safe_path_url(self, url)
+        if parsed is None:
+            return None
+        segments, trailing_slash, query_str = parsed
+        if trailing_slash:
+            return None
+        is_es_product = (
+            len(segments) == 3 and segments[0].lower() == "es" and segments[1].lower() == "product"
+        )
+        is_short_product = len(segments) == 2 and segments[0].lower() == "product"
+        if not (is_es_product or is_short_product):
+            return None
+        match = _MEDIAMARKT_PRODUCT_RE.fullmatch(segments[-1])
+        if match is None:
+            return None
+        pid = f"mm:{match.group('id')}"
+        normalized_path = "/" + "/".join(segments)
+        return pid, normalized_path, parse_qsl(query_str, keep_blank_values=True)
+
+    def _filter_variants(
+        self, query: list[tuple[str, str]]
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        return self._filter_variant_params(
+            query,
+            variant_keys=_MEDIAMARKT_VARIANT_KEYS,
+            value_validator=_MEDIAMARKT_VARIANT_VAL_RE.fullmatch,
+            dedup_as_removed=True,
+        )
+
+    def product_identity(self, url: str) -> str | None:
+        """Return product id (with retained variant params) for an in-scope product link."""
+        found = self._identify(url)
+        if found is None:
+            return None
+        pid, _, query = found
+        kept, _ = self._filter_variants(query)
+        return f"{pid}?{urlencode(kept)}" if kept else pid
+
+    def clean_url(self, url: str) -> str:
+        """Normalize an in-scope product URL and strip tracking/noise query parameters."""
+        found = self._identify(url)
+        if found is None:
+            return super().clean_url(url)
+        _, normalized_path, query = found
+        kept, removed = self._filter_variants(query)
+        result = urlunsplit(("https", "www.mediamarkt.es", normalized_path, urlencode(kept), ""))
+        self._log_url_cleaned(removed, url_domain="mediamarkt")
+        return result
+
+
 # Always-on rules, consulted before snapshot rules so an external rules file cannot drop them.
 _BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
     AmazonEsRule(),
@@ -864,6 +949,7 @@ _BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
     MiraviaRule(),
     ElCorteInglesRule(),
     PcComponentesRule(),
+    MediaMarktRule(),
 )
 
 _DEFAULT_RULES: tuple[MarketplaceRule, ...] = (
@@ -999,6 +1085,7 @@ __all__ = [
     "ElCorteInglesRule",
     "MarketplaceRegistry",
     "MarketplaceRule",
+    "MediaMarktRule",
     "MegamarketRule",
     "MiraviaRule",
     "OzonRule",

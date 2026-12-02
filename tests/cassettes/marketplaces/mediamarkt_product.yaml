@@ -1,0 +1,33 @@
+# Synthetic fixture (WISHENKA-416): hand-written, not recorded from the live site.
+version: 1
+marketplace: mediamarkt
+scenario: product
+interactions:
+  - recorded_at: "2026-12-02T00:00:00Z"
+    request:
+      method: GET
+      uri: https://www.mediamarkt.es/es/product/_ok-owm-6143-d-6-kg-169976364.html
+      headers: {}
+      body: null
+    response:
+      status:
+        code: 200
+        message: OK
+      http_version: HTTP/1.1
+      headers:
+        content-type:
+          - text/html; charset=utf-8
+      body:
+        string: |
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="utf-8">
+            <title>Lavadora carga frontal OK OWM 6143 D 6 kg - MediaMarkt</title>
+            <meta property="og:title" content="Lavadora carga frontal OK OWM 6143 D 6 kg">
+            <meta property="og:site_name" content="MediaMarkt">
+            <meta property="og:image" content="https://plain.example/lavadora.jpg">
+            <script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Lavadora carga frontal OK OWM 6143 D 6 kg","offers":{"@type":"Offer","url":"https://www.mediamarkt.es/es/product/_ok-owm-6143-d-6-kg-169976364.html","price":"229.99","priceCurrency":"EUR"}}</script>
+          </head>
+          <body></body>
+          </html>
