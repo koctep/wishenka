@@ -1,0 +1,33 @@
+# Synthetic fixture (WISHENKA-417): hand-written, not recorded from the live site.
+version: 1
+marketplace: decathlon
+scenario: product
+interactions:
+  - recorded_at: "2026-12-02T00:00:00Z"
+    request:
+      method: GET
+      uri: https://www.decathlon.es/es/p/tienda-campana-trekking-mt900/_/R-p-301558
+      headers: {}
+      body: null
+    response:
+      status:
+        code: 200
+        message: OK
+      http_version: HTTP/1.1
+      headers:
+        content-type:
+          - text/html; charset=utf-8
+      body:
+        string: |
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="utf-8">
+            <title>Tienda de campana trekking 2 plazas MT900 - Decathlon</title>
+            <meta property="og:title" content="Tienda de campana trekking 2 plazas MT900">
+            <meta property="og:site_name" content="Decathlon">
+            <meta property="og:image" content="https://plain.example/tienda.jpg">
+            <script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Tienda de campana trekking 2 plazas MT900","offers":{"@type":"Offer","url":"https://www.decathlon.es/es/p/tienda-campana-trekking-mt900/_/R-p-301558","price":"199.99","priceCurrency":"EUR"}}</script>
+          </head>
+          <body></body>
+          </html>
