@@ -22,7 +22,7 @@ from wishenka.items.fetcher import (
     fetch_provenance,
     validate_url,
 )
-from wishenka.items.marketplaces import MarketplaceRegistry
+from wishenka.items.marketplaces import BaseMarketplaceRule, MarketplaceRegistry
 from wishenka.items.models import InputType
 from wishenka.items.parser import HtmlMetadataExtractor, derive_store_name, extract_domain
 from wishenka.items.preview_cache import PreviewCache
@@ -65,6 +65,9 @@ CHALLENGE_SIGNATURES = [
     "api-services-support@amazon",
     "enter the characters you see below",
     "introduce los caracteres",
+    "_____tmd_____",
+    "x5secdata",
+    "baxia-dialog",
 ]
 
 
@@ -170,6 +173,31 @@ class ItemPreviewService:
         safe_target_url = sanitize_link(target_url)
         url_domain = extract_domain(safe_target_url)
         store_name = derive_store_name(safe_target_url or "") or None
+
+        rule = MarketplaceRegistry.get_rule(target_url)
+        product_rule = (
+            rule if isinstance(rule, BaseMarketplaceRule) and rule.requires_product_url else None
+        )
+        source_id = product_rule.product_identity(target_url) if product_rule else None
+        if product_rule is not None and source_id is None:
+            logger.info(
+                "Link is not a product page for domain %s; skipping network",
+                url_domain,
+                extra={
+                    "event": "item_preview_non_product_link",
+                    "url_domain": url_domain,
+                    "input_type": classification.input_type.value,
+                    "fallback_reason": "not_a_product_link",
+                },
+            )
+            return ItemPreviewDTO(
+                input_type=classification.input_type,
+                url=safe_target_url,
+                store_name=store_name,
+                title=classification.residual_text,
+                is_fallback=True,
+                fallback_reason="not_a_product_link",
+            )
 
         cache_key = f"{self.routes.cache_identity}:{target_url}" if self.routes else target_url
         cacheable = client is None and routes is None and self.client is None
@@ -431,6 +459,28 @@ class ItemPreviewService:
 
         response_domain = extract_domain(response_url) or url_domain
         effective_store = derive_store_name(response_url) or store_name
+
+        if product_rule is not None and product_rule.product_identity(response_url) != source_id:
+            logger.warning(
+                "Redirect left the product page (%s -> %s); degrading gracefully",
+                url_domain,
+                response_domain,
+                extra={
+                    "event": "item_preview_redirect_rejected",
+                    "url_domain": url_domain,
+                    "response_domain": response_domain,
+                    "input_type": classification.input_type.value,
+                    "fallback_reason": "redirected_off_product",
+                },
+            )
+            return ItemPreviewDTO(
+                input_type=classification.input_type,
+                url=safe_target_url,
+                store_name=store_name,
+                title=classification.residual_text,
+                is_fallback=True,
+                fallback_reason="redirected_off_product",
+            )
 
         if self._is_challenge(html_text):
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)

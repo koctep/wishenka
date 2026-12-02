@@ -87,6 +87,12 @@ The `wishenka.items` package and its integration with `wishenka.wishlists` imple
    - Supported international store: **Amazon.es** (`WISHENKA-410`), an always-on built-in rule
      that canonicalizes product links to `https://www.amazon.es/dp/<ASIN>` (see section 2).
      Other Amazon domains are not supported and keep the generic cleanup.
+   - Supported international store: **AliExpress** (`WISHENKA-411`), an always-on built-in rule
+     for exactly five hosts (`aliexpress.com`, `www.aliexpress.com`, `ru.aliexpress.com`,
+     `aliexpress.ru`, `www.aliexpress.ru`) that canonicalizes product links to
+     `https://www.aliexpress.com/item/<id>.html[?sku_id=<n>]` and applies strict price and
+     currency extraction (see sections 2, 5 and 6). Other AliExpress hosts and TLDs are not
+     supported and keep their previous behavior.
    - Resolves canonical store names and platform aliases (e.g. `wb.ru` $\rightarrow$ `Wildberries`, `m.avito.ru` $\rightarrow$ `Авито`).
 3. **Server-Side Request Forgery (SSRF) Defense**:
    - Multi-layered defense-in-depth driven by an immutable [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L49-L77) resolved from [`Settings`](file:///home/src/wishenka/config.py#L68-L205) (`WISHENKA_SSRF_*` environment variables / `.env`), preventing outbound calls to internal infrastructure, local loops, cloud metadata services, and unroutable addresses:
@@ -182,6 +188,18 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
   - `BaseMarketplaceRule.store_name_overrides_page: bool = False`. When a rule sets it to `True`,
     `derive_store_name` returns the rule's `store_name` even if the page supplies `og:site_name`
     or a brand (see section 5).
+  - Optional hooks added for AliExpress (`WISHENKA-411`). Every default keeps the previous
+    behavior, so existing and externally configured rules are unaffected:
+    - `strict_pricing: bool = False`: when `True`, the extractor empties price and currency
+      together instead of guessing (see *AliExpress strict pricing* in section 5).
+    - `requires_product_url: bool = False`: when `True`, `ItemPreviewService` requires the source
+      link and the final (post-redirect) link to identify the same product (see section 6).
+    - `matches_host(host: str) -> bool`: checks the raw host as written, with `www.` kept.
+      The default accepts every host.
+    - `product_identity(url: str) -> str | None`: returns a product identifier for the link. The
+      default returns `None` (unsupported).
+    - The service reads these through `isinstance(rule, BaseMarketplaceRule)`, so a rule object
+      that is not a `BaseMarketplaceRule` subclass never triggers the product-link checks.
 - **Configured & Standard Marketplace Rules**:
   - [`ConfiguredMarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L119-L140): `BaseMarketplaceRule` subclass constructed from external config entries via `ConfiguredMarketplaceRule.from_config(config)`.
   - Built-in default rule classes (preserved for backward compatibility and default snapshot):
@@ -212,6 +230,37 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
       authority, or a link with a malformed port is cleaned by the generic cleaner
       (tracking parameters only), not canonicalized.
     - **Idempotence**: cleaning an already canonical link returns it unchanged.
+  - **AliExpress (`AliExpressRule`, `WISHENKA-411`)**: `("aliexpress.com", "ru.aliexpress.com",
+    "aliexpress.ru")`, store name `"AliExpress"`, `store_name_overrides_page = True`,
+    `strict_pricing = True`, `requires_product_url = True`. Like Amazon.es it is not part of
+    `_DEFAULT_RULES` (see *Always-on built-in rules* below).
+    - **Hosts (exactly five)**: `aliexpress.com`, `www.aliexpress.com`, `ru.aliexpress.com`,
+      `aliexpress.ru`, `www.aliexpress.ru` (case-insensitive). `matches` accepts the three listed
+      domains with an optional single `www.`; `matches_host` accepts only the five raw hosts. Any
+      other subdomain (`m.`, `a.`, `es.`, `fr.`, `login.`, `www.ru.`, ...) and any other TLD do not
+      match, so those links keep their old behavior, including the `KNOWN_STORES` store name
+      `AliExpress` for `aliexpress.com` / `aliexpress.ru` and their subdomains.
+    - **Product link**: `product_identity` returns the numeric product id for the path forms
+      `/item/<id>.html`, `/item/<slug>/<id>.html` and `/i/<id>.html` (optional trailing slash,
+      case-insensitive, id of 8 to 20 digits). It returns `None` for any other path, a host
+      outside the five, credentials in the authority, or a malformed port.
+    - **Canonical form**: a product link is reduced to
+      `https://www.aliexpress.com/item/<id>.html[?sku_id=<n>]` (scheme forced to `https`, host
+      forced to `www.aliexpress.com`, slug, port and fragment dropped). Links on `ru.aliexpress.com`,
+      `aliexpress.ru` and `www.aliexpress.ru` are canonicalized to the `.com` host, so the
+      canonical string is both the stored link and the URL that is fetched: an `aliexpress.ru`
+      link is fetched on `.com` (see *Known limitations of AliExpress support*).
+    - **Variant parameter**: only `sku_id` (or `skuId`, key matched case-insensitively) with a
+      numeric value of 1 to 20 digits survives, and is written as `sku_id`. The first valid
+      occurrence wins. Every other parameter (`spm`, `utm_*`, `skuAttr`, a non-numeric `sku_id`,
+      a repeated `sku_id`, ...) is dropped. When anything is dropped, `marketplace_url_cleaned` is
+      logged with `url_domain="aliexpress"` (a constant label, not the host), the removed count and
+      the removed key names only.
+    - **Generic fallback**: a link on one of the five hosts that is not a product link (home page,
+      search, a path without a valid id), a link with credentials, or a link with a malformed
+      port is cleaned by the generic cleaner (tracking parameters only), not canonicalized. On the
+      preview path such a link never reaches the network (`not_a_product_link`, see section 6).
+    - **Idempotence**: cleaning an already canonical link returns it unchanged.
 - **External Rules Schema & Hot-Reload Manager ([`wishenka/items/rules_config.py`](file:///home/src/wishenka/items/rules_config.py))**:
   - **Pydantic v2 Schemas** (`ConfigDict(frozen=True, extra="forbid")`):
     - [`MarketplaceRulesFileConfig`](file:///home/src/wishenka/items/rules_config.py#L168-L177): `version: Literal[1] = 1`, `tracking: TrackingConfig`, `marketplaces: tuple[MarketplaceRuleConfig, ...]` (defaults to `DEFAULT_MARKETPLACE_CONFIGS`).
@@ -225,13 +274,14 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - `configure(path)` loads initial rules (or resets to defaults when `path` is `None`/blank). `reload_if_changed()` compares `(st_mtime_ns, st_size, st_ino)` via `os.stat` (skipping unchanged files and repeated failed stat signatures), and `reload()` forces a reload.
     - Fault tolerance: on `OSError`, `yaml.YAMLError`, `json.JSONDecodeError`, `ValueError`, or `ValidationError`, preserves the last valid `MarketplaceRulesSnapshot` (or built-in defaults on initial load failure) and logs `marketplace_rules_load_failed` / `marketplace_rules_reload_failed`.
 - **Always-on built-in rules (`_BUILTIN_RULES`)**:
-  - `_BUILTIN_RULES = (AmazonEsRule(),)` is consulted by `MarketplaceRegistry.get_rule` before
-    the snapshot rules. It is independent of the active `MarketplaceRulesSnapshot`, so
-    `MarketplaceRegistry.configure(path)` with an external rules file, a reload or a failed
-    reload cannot remove Amazon.es support. The rule is not configurable through the external
-    file (its hosts, parameter allowlist and store name are constants in the code).
-  - Because the built-in rule is consulted first, an external file entry that lists
-    `amazon.es` never takes precedence over it.
+  - `_BUILTIN_RULES = (AmazonEsRule(), AliExpressRule())` is consulted by
+    `MarketplaceRegistry.get_rule` before the snapshot rules. It is independent of the active
+    `MarketplaceRulesSnapshot`, so `MarketplaceRegistry.configure(path)` with an external rules
+    file, a reload or a failed reload cannot remove Amazon.es or AliExpress support. The rules are
+    not configurable through the external file (hosts, parameter allowlists, path patterns and
+    store names are constants in the code).
+  - Because the built-in rules are consulted first, an external file entry that lists
+    `amazon.es` or `aliexpress.com` never takes precedence over them.
 - **Registry [`MarketplaceRegistry`](file:///home/src/wishenka/items/marketplaces.py#L205-L281)**:
   - Facade over `_default_manager` providing `get_manager()`, `configure(path)`, `reload()`, `reload_if_changed()`, `reset_to_defaults()`, `register(rule)` (appends in-process extra rules preserved across snapshot reloads), `get_rule(url_or_domain)`, `clean_url(url)`, and `derive_store_name(url_or_domain)`.
   - Logs `marketplace_rule_matched` (at `DEBUG`) upon successful rule dispatch.
@@ -244,6 +294,13 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
   - When `extract_domain` returns `None`, `get_rule` treats the string as a bare domain only if it
     contains neither `://` nor `@`; otherwise there is no rule. A raw link, which may carry
     credentials, is never used as a domain.
+  - **Raw-host check (`WISHENKA-411`)**: besides `rule.matches(domain)`, `get_rule` computes the
+    lowercase host as written (`_raw_host`, `www.` kept; a bare domain is used as is) and applies
+    the rule's optional `matches_host` (rules without it accept every host). The check is needed
+    because `extract_domain` strips one `www.` and `AliExpressRule.matches` strips another, so
+    `www.ru.aliexpress.com` and `www.www.aliexpress.com` would otherwise match; with the raw host
+    they are rejected, `get_rule` returns `None` and they keep the generic behavior. A rejected
+    rule does not stop the search: later rules are still tried.
 
 ### 3. SSRF Protection Suite (`wishenka.items.ssrf`)
 
@@ -476,7 +533,7 @@ Parses HTML documents using `BeautifulSoup4` with a multi-level fallback cascade
     legacy whole-unit helper and truncates the fraction. The preview uses the decimal helper.
   - `extract_currency` recognizes supported codes and inline labels; `normalize_currency`
     resolves the currency or falls back to `RUB`. See the pricing notes below.
-  - [`derive_store_name`](file:///home/src/wishenka/items/parser.py#L363-L391): Resolves store name via priority: a matching rule with `store_name_overrides_page` (Amazon.es returns `"Amazon"`, ignoring `og:site_name` and brand) $\rightarrow$ OpenGraph `og:site_name` $\rightarrow$ brand $\rightarrow$ [`MarketplaceRegistry.derive_store_name`](file:///home/src/wishenka/items/marketplaces.py#L276) (configured/registered rules take precedence over static fallbacks) $\rightarrow$ `KNOWN_STORES` domain map $\rightarrow$ clean domain.
+  - [`derive_store_name`](file:///home/src/wishenka/items/parser.py#L363-L391): Resolves store name via priority: a matching rule with `store_name_overrides_page` (Amazon.es returns `"Amazon"` and AliExpress returns `"AliExpress"`, ignoring `og:site_name` and brand) $\rightarrow$ OpenGraph `og:site_name` $\rightarrow$ brand $\rightarrow$ [`MarketplaceRegistry.derive_store_name`](file:///home/src/wishenka/items/marketplaces.py#L276) (configured/registered rules take precedence over static fallbacks) $\rightarrow$ `KNOWN_STORES` domain map $\rightarrow$ clean domain.
 
 #### Amazon.es fallback extraction layer (`WISHENKA-410`)
 
@@ -505,6 +562,44 @@ desktop layout:
 - **Failure isolation**: any exception inside the fallback is logged as `amazon_fallback_skipped`
   (`WARNING`, with traceback) and the layer returns nothing instead of failing the extraction.
 - **Store name**: `"Amazon"`, via the rule marker described above.
+
+#### AliExpress strict pricing (`WISHENKA-411`)
+
+AliExpress has no store-specific selectors or fallback layer: it uses only the generic cascade
+(JSON-LD, OpenGraph, Microdata, `<title>`). What differs is the pricing policy. The extractor
+reads `strict_pricing` of the rule returned by `_lookup_rule(base_url)` (a lazy
+`MarketplaceRegistry.get_rule` call that returns `None` only when the import fails). Every other
+store keeps the lenient behavior described in the next section. In strict mode a price is shown
+only together with an explicit currency; otherwise **both** `price` and `currency` are `None`:
+
+- **Ambiguous price**: when the JSON-LD `offers` tree carries more than one distinct actual price
+  (several offers, or `lowPrice` different from `highPrice`; fields `price`, `lowPrice`,
+  `highPrice`, `minPrice`, `maxPrice`), no price is taken, `strict_price_dropped` with reason
+  `ambiguous_price` is logged, and the OpenGraph and Microdata price steps are skipped too, so a
+  later source cannot fill in a guessed price. Title, image and description are still extracted.
+- **List prices ignored**: a `priceSpecification` whose `priceType` ends with `ListPrice`,
+  `StrikethroughPrice`, `SRP` or `MSRP` (case-insensitive) is removed before the price is read, and
+  does not count towards ambiguity. When something was removed, `strict_list_price_ignored` is
+  logged.
+- **No currency guess**: the JSON-LD price is not paired with a currency recovered from the
+  number, and the final currency comes from `explicit_currency(currency_raw, fallback_text=price_raw)`.
+  A bare `$`, `¥` or `￥` is not resolved (these fit many currencies). The explicit `US $` form is
+  USD, and explicit codes, names and unambiguous symbols (`€`, `£`, `₽`, ...) still resolve. If
+  the price or the currency is missing, both are set to `None`; when a price had been parsed but the
+  currency is missing, `strict_price_dropped` with reason `ambiguous_currency` is logged.
+- **Helpers**: `extract_currency(raw_text, *, allow_ambiguous_symbols=True)` keeps its old
+  behavior by default. With `allow_ambiguous_symbols=False` a bare ambiguous symbol returns `None`
+  and `US $` becomes `USD`. `explicit_currency` is the strict-mode wrapper over it. In the default
+  mode `US $` is still resolved as a plain `$`.
+- **`currency: str | None`**: `ExtractedMetadata.currency` and `ItemPreviewDTO.currency` accept
+  `None` (the default value is unchanged: `DEFAULT_CURRENCY`). A parsed AliExpress page can
+  therefore return `price=None, currency=None`, and the preview API can return `currency: null`.
+  Accepted deviation: degraded previews (`anti_bot_challenge`, `not_a_product_link`,
+  `redirected_off_product`) are built without a currency argument, so they keep the default
+  currency with `price=None`. The preview card template falls back to `DEFAULT_CURRENCY` when
+  `preview.currency` is empty. Tracked in [WISHENKA-459](https://pypost.atlassian.net/browse/WISHENKA-459).
+- **Logging**: both events are `DEBUG` and carry only `url_domain` and a reason code, never a
+  price, a currency or a product id.
 
 #### International prices and currency
 
@@ -637,11 +732,17 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
   - For `PLAIN_TEXT`, returns manual entry preview immediately without network activity.
   - For `EXPLICIT_URL`, `IMPLICIT_URL`, and `COMPOSITE_SHARE`, first rejects a link that is `url_truncated` or for which [`sanitize_link`](file:///home/src/wishenka/items/ssrf.py#L123-L129) returns `None` (see *Rejected links* below).
   - Otherwise cleans the link with `MarketplaceRegistry.clean_url` (tracking parameters, plus rule-specific canonicalization such as Amazon.es) and applies `sanitize_link` to the result. Every `ItemPreviewDTO.url`, including success, comes from that sanitized link, as do the initial `url_domain` and `store_name`. The fetch and the cache key keep the original link, so a link with credentials is still blocked (`ssrf_blocked`).
+  - **Product-link guard (`WISHENKA-411`)**: the service looks up the rule for the cleaned link. When it is a `BaseMarketplaceRule` with `requires_product_url` (AliExpress), the source product id is `product_identity(cleaned link)`; the resulting non-product and redirect checks are described under *AliExpress product-link checks*. Other stores are unaffected.
   - After a response (success, anti-bot, HTTP error or metadata parsing failure), `url_domain` and `store_name` are derived from the host of the final response URL after redirects, falling back to the values from the sanitized link. On success, `extracted.store_name` from the page takes priority.
 - **Rejected links (`fallback_reason="invalid_url"`)**:
   - Returned before `clean_url`, the cache and any network access: `url=None`, `store_name=None`, `is_fallback=True`, and `title=classification.residual_text` (`None` for a truncated link).
   - Logs `item_preview_invalid_url` (`WARNING`) without the link, domain, residual text or exception text.
   - Applies to any uncleanable link, with or without credentials (for example `https://host:abc/x`).
+- **AliExpress product-link checks (`WISHENKA-411`)** (rules with `requires_product_url`):
+  - **Non-product link (`fallback_reason="not_a_product_link"`)**: when `product_identity(cleaned link)` is `None` (home page, search, a path without a valid id, an id of the wrong length), the service returns before the cache lookup and before any network or DNS access. The DTO has `url` = the sanitized cleaned link, the store name derived from it (`AliExpress`), `title=classification.residual_text`, `is_fallback=True`, no price, and the default currency. It logs `item_preview_non_product_link` (`INFO`).
+  - **Redirect off the product (`fallback_reason="redirected_off_product"`)**: after the response URL is known and before the anti-bot scan, `product_identity(response_url)` must equal the source id. The check runs on a fresh fetch and on a preview-cache hit alike (the cached final URL is compared). A redirect to the home page, a login host, `m.aliexpress.com`, a `/_____tmd_____/punish` page or another product id degrades with the cleaned source link and store name kept, `title=classification.residual_text`, and `item_preview_redirect_rejected` (`WARNING`). A redirect between the five hosts to the same id (for example `www.aliexpress.com` to `aliexpress.ru`, optionally with a trailing slash or query) is followed normally. SSRF validation still applies to every hop.
+  - The off-list target is still requested and read before it is discarded, and the check does not run on the HTTP error branch (`403`, `429`, `503` after a redirect); see *Known limitations of AliExpress support*.
+  - **Store name**: `AliExpress` is forced by the rule marker over `og:site_name` and brand on the five hosts; other AliExpress hosts keep the page-provided name.
 - **Anti-Bot Challenge & WAF Detection**:
   - Inspects upstream HTTP status codes: HTTP 403 Forbidden, HTTP 429 Too Many Requests, and HTTP 503 Service Unavailable.
   - Scans HTML bodies (including `200 OK` responses) against [`CHALLENGE_SIGNATURES`](file:///home/src/wishenka/items/service.py#L40-L64):
@@ -649,6 +750,7 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
     - Generic WAFs: `access denied`, `waf`, `ddos-guard`.
     - Qrator anti-bot shield: `qrator`, `qrator_jsid`, `qrator-js`.
     - Russian marketplace anti-bot and CAPTCHA screens (`WISHENKA-97`): `доступ ограничен`, `доступ временно ограничен`, `почти готово`, `проверка браузера`, `подтвердите, что запросы отправляли вы, а не робот`, `smartcaptcha`, `showcaptcha` (Yandex SmartCaptcha), `firewall-container` (Avito IP firewall), `antibot-challenge`, `ozon-captcha`, `fab_chlg` (Ozon / Wildberries / Megamarket).
+    - AliExpress anti-bot pages (`WISHENKA-411`): `_____tmd_____` (punish page path and element id), `x5secdata` and `baxia-dialog`. These tokens come from general descriptions of AliExpress protection and were not confirmed against a real response (see *Known limitations of AliExpress support*).
     - Amazon robot-check pages (`WISHENKA-410`): `validatecaptcha` (the `/errors/validateCaptcha` form), `api-services-support@amazon`, `enter the characters you see below` (English) and `introduce los caracteres` (Spanish). Matching is a case-insensitive substring search over the body.
   - Intercepts challenges (both on `403`/`429`/`503` and `200 OK` HTML challenge pages) and emits `item_preview_anti_bot` and `anti_bot_challenge_detected` logs (including `status_code=200` for `200 OK` challenges), returning an `ItemPreviewDTO` with `is_fallback=True`, `fallback_reason="anti_bot_challenge"`, `store_name`, and `title=classification.residual_text` (preventing challenge page `<title>` text from leaking into wish titles).
 - **Comprehensive Exception Trap**:
@@ -658,6 +760,7 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
   - Web cassette testbench errors ([`CassetteError`](file:///home/src/wishenka/items/exceptions.py#L71) / [`CassetteMissError`](file:///home/src/wishenka/items/exceptions.py#L75)): explicitly re-raised (`except CassetteError: raise`) so unrecorded requests in offline `REPLAY` mode fail immediately instead of being masked as `fallback_reason="http_error"`.
   - Other network / HTTP errors: `fallback_reason="http_error"`.
   - A truncated or uncleanable link never reaches these handlers: `fallback_reason="invalid_url"` (see *Rejected links* above).
+  - AliExpress product-link checks: `fallback_reason="not_a_product_link"` and `"redirected_off_product"` (see *AliExpress product-link checks* above).
 - Prevents unhandled 500 errors and ensures Telegram Mini App users always retain access to a functional manual wish entry form, with the residual title and sanitized URL when available.
 
 #### Pooled requests and preview cache
@@ -979,13 +1082,14 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
     into an explicit non-network `PreviewTransportConfig`. Normal preview still validates DNS.
     Recording and refresh use a separate pinned direct path and reject custom recorder transports.
 - **Reference Marketplace Cassette Catalog (`tests/cassettes/marketplaces/`)**:
-  - Contains 12 reference YAML cassettes: 10 sanitized cassettes covering the top-5 Russian marketplaces and 2 synthetic Amazon.es cassettes, across two scenarios (`product` and `antibot`):
+  - Contains 14 reference YAML cassettes: 10 sanitized cassettes covering the top-5 Russian marketplaces and 4 synthetic cassettes (Amazon.es and AliExpress, 2 each), across two scenarios (`product` and `antibot`) for 7 stores:
     - **Ozon**: `ozon_product.yaml` (`200 OK` JSON-LD `Product` + OpenGraph), `ozon_antibot.yaml` (`403 Forbidden` Cloudflare / «Доступ ограничен»).
     - **Wildberries**: `wildberries_product.yaml` (`200 OK` JSON-LD `@graph` + `AggregateOffer`), `wildberries_antibot.yaml` (`403 Forbidden` Qrator / `qrator_jsid` / «Проверка браузера»).
     - **Yandex Market**: `yandex_market_product.yaml` (`200 OK` OpenGraph + JSON-LD), `yandex_market_antibot.yaml` (`200 OK` Yandex SmartCaptcha `<title>Почти готово...</title>` / `smartcaptcha`).
     - **Avito**: `avito_product.yaml` (`200 OK` Microdata + OpenGraph), `avito_antibot.yaml` (`200 OK` Avito IP firewall `<title>Доступ ограничен: проблема с IP</title>` / `firewall-container`).
     - **Megamarket**: `megamarket_product.yaml` (`200 OK` JSON-LD `@graph` + `AggregateOffer`), `megamarket_antibot.yaml` (`503 Service Unavailable` DDoS-Guard / «Проверка браузера»).
     - **Amazon.es** (`WISHENKA-410`, synthetic): `amazon_es_product.yaml` (`200 OK`, request `https://www.amazon.es/dp/B0ABCD1234`, desktop markup with `#productTitle`, price block and `#landingImage`), `amazon_es_antibot.yaml` (`503 Service Unavailable` robot-check page with `/errors/validateCaptcha`). Both are hand-written, not recorded from the live site (header comment in each file), because real Amazon.es responses could not be captured. The `200 OK` captcha variant is built inline in `tests/test_amazon_es_support.py`, not stored as a cassette. Do not run `--mode refresh` on them blindly: a refresh replaces the synthetic content with whatever Amazon.es serves to the shared fetcher.
+    - **AliExpress** (`WISHENKA-411`, synthetic): `aliexpress_product.yaml` (`200 OK`, request `https://www.aliexpress.com/item/1005005123456789.html?sku_id=12000032123456`, OpenGraph plus JSON-LD `Product` with `Offer` price `23.99` / `USD`), `aliexpress_antibot.yaml` (`403 Forbidden`, request `https://www.aliexpress.com/item/1005005123456789.html`, "Captcha Interception" page with an `x5secdata` token). Both are hand-written, not recorded from the live site (header comment in each file). The request URIs are the canonical form, because the preview service requests the canonical link and the cassette matches on the request URI. The `200 OK` challenge pages (`x5secdata`, `_____tmd_____`, `baxia-dialog`), the `503` page and all redirect cases are built inline in `tests/test_aliexpress_support.py`, not stored as cassettes. Do not run `--mode refresh` on them blindly; recording a real cassette from a dirty AliExpress link would also produce a URI the service never requests (see *Known limitations of AliExpress support*).
 - **CLI Audit & Recording Utility (`python -m wishenka.items.cassettes`)**:
   - `--verify` (or `--mode replay`): Verifies all `*.yaml` cassettes in `--cassettes-dir` offline through `ItemPreviewService.fetch_preview`, asserting that `product` cassettes resolve with `is_fallback=False` and `antibot` cassettes degrade gracefully with `is_fallback=True`.
   - `--mode record|refresh --url <url> --output <path>` records or refreshes a cassette
@@ -1059,8 +1163,8 @@ WishlistError
 | [`InputType`](file:///home/src/wishenka/items/models.py#L7-L13) | `wishenka.items.models` | Enum: `plain_text`, `explicit_url`, `implicit_url`, `composite_share`. |
 | [`ItemPriority`](file:///home/src/wishenka/items/models.py#L16-L21) | `wishenka.items.models` | Enum: `low`, `medium`, `high`. |
 | [`InputClassificationResult`](file:///home/src/wishenka/items/models.py#L40-L49) | `wishenka.items.models` | Result dataclass with `input_type`, `normalized_url`, `residual_text`, `raw_input`, `url_truncated` (default `False`). |
-| [`ExtractedMetadata`](file:///home/src/wishenka/items/models.py#L34-L46) | `wishenka.items.models` | Raw parsed fields: `title`, `description`, `image_url`, `price`, `currency`, `store_name`, `store_icon_url`, `raw_html_title`. |
-| [`ItemPreviewDTO`](file:///home/src/wishenka/items/schemas.py#L11-L24) | `wishenka.items.schemas` | Pydantic DTO for client preview rendering, including `is_fallback` and `fallback_reason`. |
+| [`ExtractedMetadata`](file:///home/src/wishenka/items/models.py#L34-L46) | `wishenka.items.models` | Raw parsed fields: `title`, `description`, `image_url`, `price`, `currency` (`str \| None`, default `DEFAULT_CURRENCY`; `None` only for strict-pricing stores, `WISHENKA-411`), `store_name`, `store_icon_url`, `raw_html_title`. |
+| [`ItemPreviewDTO`](file:///home/src/wishenka/items/schemas.py#L11-L24) | `wishenka.items.schemas` | Pydantic DTO for client preview rendering, including `is_fallback` and `fallback_reason`. `currency` is `str \| None` (default `DEFAULT_CURRENCY`); the API may return `currency: null` for a parsed AliExpress page without an unambiguous currency. |
 | [`MarketplaceRule`](file:///home/src/wishenka/items/marketplaces.py#L83-L97) | `wishenka.items.marketplaces` | Runtime-checkable Protocol for marketplace URL cleaning and store resolution. |
 | [`CassetteMode`](file:///home/src/wishenka/items/cassettes.py#L88-L93) | `wishenka.items.cassettes` | `StrEnum` for web cassette execution mode: `replay` (default), `record`, `refresh`. |
 | [`CassetteRequest`](file:///home/src/wishenka/items/cassettes.py#L175-L205) | `wishenka.items.cassettes` | Frozen dataclass representing a sanitized HTTP request (`method`, `uri`, `headers`, `body`). |
@@ -1686,7 +1790,7 @@ chain without network or global DNS-cache changes. Missing interactions raise `C
 CLI commands for offline cassette verification and controlled recording/refresh:
 
 ```bash
-# Verify all 12 reference marketplace cassettes offline (product + antibot for 6 stores)
+# Verify all 14 reference marketplace cassettes offline (product + antibot for 7 stores)
 python -m wishenka.items.cassettes --verify
 
 # Record or refresh a single marketplace cassette with automatic header/cookie/URI sanitization
@@ -1844,6 +1948,8 @@ All events are logged via structured extra dictionaries under logger names `"wis
 | `amazon_fallback_applied` | `DEBUG` | `url_domain`, `filled_fields` (subset of `title`, `price`, `image`) | Amazon.es fallback layer ran for an Amazon.es page. Emitted on every Amazon.es extraction, with an empty `filled_fields` when nothing was filled. No values are logged. |
 | `amazon_price_ambiguous` | `DEBUG` | `candidates_count`, `is_range` | Amazon.es price skipped: several candidates or a single price range. Not emitted when there is no candidate. |
 | `amazon_fallback_skipped` | `WARNING` | — (traceback attached) | Unexpected exception inside the Amazon.es fallback; the layer is skipped and extraction continues. |
+| `strict_price_dropped` | `DEBUG` | `url_domain`, `reason` (`ambiguous_price` or `ambiguous_currency`) | Strict pricing (AliExpress, `WISHENKA-411`) emptied price and currency: several distinct offer prices, or a price without an explicit currency. No values are logged. |
+| `strict_list_price_ignored` | `DEBUG` | `url_domain`, `reason="list_price_ignored"` | Strict pricing removed a list, strikethrough, SRP or MSRP `priceSpecification` before reading the price. No values are logged. |
 | `marketplace_rules_loaded` | `INFO` | `rules_path`, `marketplaces_count`, `tracking_prefixes_count`, `tracking_keys_count`, `tracking_value_rules_count` | Initial external marketplace & tracking rules file loaded into active snapshot. |
 | `marketplace_rules_reloaded` | `INFO` | `rules_path`, `marketplaces_count`, `tracking_prefixes_count`, `tracking_keys_count`, `tracking_value_rules_count` | External marketplace & tracking rules file hot-reloaded after `stat` change. |
 | `marketplace_rules_load_failed` | `ERROR` | `rules_path`, `error_type` | Initial load of external rules file failed; falls back to built-in defaults. |
@@ -1861,6 +1967,8 @@ All events are logged via structured extra dictionaries under logger names `"wis
 | `metadata_stage_resolved` | `DEBUG` | `url_domain`, `parser_stage` (`json_ld`, `opengraph`) | Intermediate parsing stage successfully resolved fields. |
 | `metadata_extraction_completed` | `INFO` | `url_domain`, `duration_ms`, `has_title`, `has_price`, `has_image` | HTML extraction completed; fields resolved. |
 | `item_preview_anti_bot` | `WARNING` | `status_code`, `url_domain`, `input_type`, `duration_ms`, `fallback_reason` | Intercepted anti-bot gate (`403`, `429`, `503`, or `200 OK` HTML matching `CHALLENGE_SIGNATURES` including Russian marketplace anti-bot screens). |
+| `item_preview_non_product_link` | `INFO` | `url_domain`, `input_type`, `fallback_reason="not_a_product_link"` | AliExpress link on an in-scope host without a product id; returned before cache and network (`WISHENKA-411`). |
+| `item_preview_redirect_rejected` | `WARNING` | `url_domain`, `response_domain`, `input_type`, `fallback_reason="redirected_off_product"` | The final URL after redirects does not identify the same AliExpress product (`WISHENKA-411`). Domains only, no links or ids. |
 | `anti_bot_challenge_detected` | `INFO` | `status_code`, `url_domain`, `input_type`, `duration_ms`, `fallback_reason` | Telemetry signal for anti-bot degradation monitoring (`status_code=200` on `200 OK` HTML challenges). |
 | `cassette_loaded` | `DEBUG` | `cassette_path`, `marketplace`, `scenario`, `interactions_count` | YAML cassette file loaded and parsed from disk. |
 | `cassette_saved` | `DEBUG` | `cassette_path`, `marketplace`, `scenario`, `interactions_count` | Sanitized YAML cassette persisted to disk. |
@@ -2046,11 +2154,19 @@ In accordance with security requirements:
 - **Resolution**: Paste only the link, without credentials, or type a title in the preview card.
   The log omits the link on purpose, so reproduce with synthetic values.
 
+### 3b. AliExpress Link Is Not a Product Page or Redirects Away (`fallback_reason="not_a_product_link"` / `"redirected_off_product"`)
+
+- **Symptom**: An AliExpress link gives `is_fallback=True` with an empty price and the user's residual text as the title. `item_preview_non_product_link` (`INFO`) or `item_preview_redirect_rejected` (`WARNING`) is logged.
+- **Cause**: `not_a_product_link`: the link is on one of the five in-scope hosts but has no `/item/<id>.html` or `/i/<id>.html` path with an id of 8 to 20 digits (home page, search, a short or very long id); no request was made. `redirected_off_product`: the request was redirected to a page whose product id differs from the source (home, login, `m.aliexpress.com`, the punish page, another product).
+- **Resolution**: Expected degradation. Ask the user for a full product link (`https://www.aliexpress.com/item/<id>.html`), or enter title and price manually. Short links (`a.aliexpress.com/...`) and `m.` links are out of scope ([WISHENKA-460](https://pypost.atlassian.net/browse/WISHENKA-460)).
+
 ### 4. Anti-Bot Challenge Fallbacks (Cloudflare / Qrator / WAF / Turnstile / SmartCaptcha / Avito Firewall / 200 OK & 403 / 503)
 - **Symptom**: `ItemPreviewDTO` returns with `is_fallback=True` and `fallback_reason="anti_bot_challenge"`.
 - **Cause**: The remote store (e.g. Ozon, Wildberries, Yandex Market, Avito, Megamarket) uses anti-scraping mitigation returning HTTP 403, 429, 503, or `200 OK` HTML/JavaScript challenge pages (`_cf_chl_opt`, `turnstile`, `qrator`, `ddos-guard`, `smartcaptcha`, `showcaptcha`, `firewall-container`, `доступ ограничен`, `почти готово`, `проверка браузера`).
 - **Resolution**: This is the expected design behavior. The frontend receives the fallback preview populated with the sanitized URL, the recognized store name, and the user's residual text (never leaking challenge page titles like `"Почти готово..."` or `"Доступ ограничен: проблема с IP"`), prompting the user to confirm or edit title and price manually. Dedicated official store APIs or headless rendering sidecars can be attached via [WISHENKA-55](https://pypost.atlassian.net/browse/WISHENKA-55).
 - **Amazon.es**: Amazon answers automated requests with a robot-check page, either `503` or `200 OK` containing `/errors/validateCaptcha`. Both degrade to the fallback preview with the canonical `https://www.amazon.es/dp/<ASIN>` link and store name `Amazon`. A normal page whose body contains a broad signature (`waf`, `turnstile`, `access denied`) is also treated as a challenge; see *Known limitations of Amazon.es support*.
+
+- **AliExpress** (`WISHENKA-411`): `x5secdata`, `_____tmd_____` and `baxia-dialog` in a `200 OK` body, or a `403`/`429`/`503` status, degrade to the fallback preview with the canonical `https://www.aliexpress.com/item/<id>.html` link and store name `AliExpress`. The three tokens are unverified (see *Known limitations of AliExpress support*).
 
 ### Cassette Miss During Offline Replay (`CassetteMissError`)
 - **Symptom**: Running marketplace cassette tests (`pytest tests/test_marketplace_cassettes.py` or `python -m wishenka.items.cassettes --verify`) raises `CassetteMissError: No recorded interaction for GET <uri> in cassette <path>` and logs `event="cassette_miss"`.
@@ -2074,10 +2190,24 @@ In accordance with security requirements:
 - **Price in INFO log**: `metadata_extraction_completed` logs the resolved price at `INFO` for all stores (pre-existing). Tracked in [WISHENKA-448](https://pypost.atlassian.net/browse/WISHENKA-448).
 - **Other Amazon domains** (`.fr`, `.it`, `.de`, `.com`, ...) and the `m.` and `smile.` subdomains of `amazon.es` are out of scope and unchanged. Cassette tooling still normalizes URIs with the generic `clean_url` ([WISHENKA-453](https://pypost.atlassian.net/browse/WISHENKA-453)).
 
+### 5c. Known limitations of AliExpress support (`WISHENKA-411`)
+- **Canonical host `.com` for all five hosts**: `ru.aliexpress.com`, `aliexpress.ru` and `www.aliexpress.ru` links are canonicalized to `https://www.aliexpress.com/item/<id>.html`, and that string is both stored and fetched. Price, currency and title come from `.com` with whatever geolocation `.com` serves to the server, and if the `.ru` catalog differs the stored link may point to another or a missing product. The redirect check compares only the numeric id, so a `.com` to `.ru` hop with the same id is accepted. Tracked in [WISHENKA-454](https://pypost.atlassian.net/browse/WISHENKA-454).
+- **Unverified anti-bot signatures**: `_____tmd_____`, `x5secdata` and `baxia-dialog` were not confirmed against real responses and are matched as substrings of the whole body. A real challenge with other markers is processed as a normal page; a legitimate page embedding one token degrades to manual entry. Tracked in [WISHENKA-455](https://pypost.atlassian.net/browse/WISHENKA-455).
+- **No markup fallback; junk title possible**: there is no AliExpress selector or embedded-JSON layer, so a page without JSON-LD/OpenGraph/Microdata gives empty fields. The raw `<title>` is still used as a title for AliExpress (it is suppressed only for Amazon.es), so a shell page can write a junk title such as `AliExpress` into the card (`is_fallback` stays `False`). Tracked in [WISHENKA-456](https://pypost.atlassian.net/browse/WISHENKA-456).
+- **Off-list redirect target is fetched**: redirects are followed and SSRF-validated per hop, but the product identity is compared only after the chain is read, so an off-list target is requested and then discarded. The HTTP error branch (`403`/`429`/`503` after a redirect) has no identity check and labels the store from the response URL. Tracked in [WISHENKA-457](https://pypost.atlassian.net/browse/WISHENKA-457).
+- **Strict pricing only for AliExpress**: other stores keep the `$`/`¥` guess and the first-offer or `lowPrice` pick. Tracked in [WISHENKA-458](https://pypost.atlassian.net/browse/WISHENKA-458).
+- **`currency` null and default currency in the form**: a parsed page may return `currency: null`, degraded previews keep the default currency with `price=None`, and the preview card falls back to `DEFAULT_CURRENCY`, so a price typed manually is pre-set to `RUB`. Tracked in [WISHENKA-459](https://pypost.atlassian.net/browse/WISHENKA-459).
+- **Non-canonical forms**: only `sku_id`/`skuId` carries a variant, so a `skuAttr` link loses its variant and the default offer is fetched. Short links (`a.aliexpress.com`, `s.click.aliexpress.com`), `m.`/`a.`/`es.`/`fr.` hosts, `www.ru.aliexpress.com` and ids shorter than 8 or longer than 20 digits get the generic behavior or manual entry; a port in a product link is silently dropped. Tracked in [WISHENKA-460](https://pypost.atlassian.net/browse/WISHENKA-460).
+- **Synthetic fixtures and request headers**: both AliExpress cassettes are hand-written and no real AliExpress response was ever verified; the shared fetcher sends an iPhone User-Agent and `Accept-Language: ru-RU`, which may change the layout, language and currency served. Tracked in [WISHENKA-445](https://pypost.atlassian.net/browse/WISHENKA-445).
+- **Test gaps**: no test covers the preview-cache path with AliExpress, a redirect followed by `403`/`429`/`503`, the junk-title shell page, a legitimate page containing a new signature token, or id-length and port edges. Tracked in [WISHENKA-461](https://pypost.atlassian.net/browse/WISHENKA-461).
+- **Shared with Amazon.es**: the broad `waf`/`turnstile`/`access denied` signatures ([WISHENKA-444](https://pypost.atlassian.net/browse/WISHENKA-444)), the price logged at `INFO` by `metadata_extraction_completed` ([WISHENKA-448](https://pypost.atlassian.net/browse/WISHENKA-448)), the lazy parser to marketplaces imports including `_lookup_rule` ([WISHENKA-450](https://pypost.atlassian.net/browse/WISHENKA-450)), repeated `get_rule` calls per request ([WISHENKA-451](https://pypost.atlassian.net/browse/WISHENKA-451)), hard-coded hosts, regexes and signatures ([WISHENKA-452](https://pypost.atlassian.net/browse/WISHENKA-452)), and cassette tooling using the generic `clean_url` ([WISHENKA-453](https://pypost.atlassian.net/browse/WISHENKA-453)).
+- **Tests**: `tests/test_aliexpress_support.py` (offline, module-level `pytest.mark.timeout(15)`) covers hosts, canonical forms, strict pricing, store name, service wiring, redirects, anti-bot (inline `200 OK` and `503` cases), the cassettes, compatibility guards for other stores and the log events.
+
 ### 6. Unresolved Product Pricing (`price` is `None`)
 - **Symptom**: Product title and store name are extracted, but `price` is returned as `None`.
 - **Cause**: The remote HTML document loads prices dynamically via client-side JavaScript or hides them in shadow DOM components without standard Schema.org JSON-LD, OpenGraph, or Microdata markup.
 - **Amazon.es**: the price is intentionally left empty when the page shows several prices or a price range (event `amazon_price_ambiguous`).
+- **AliExpress**: price and currency are intentionally both empty when the page shows several distinct prices or a price without an explicit currency (events `strict_price_dropped`, `strict_list_price_ignored`; enable `DEBUG` for `wishenka.items.parser`). A bare `$` or `¥` is not treated as a currency.
 - **Resolution**: The user can specify the price manually in the wish creation form. For high-volume stores without server-rendered markup, add store-specific JSON extraction to `wishenka.items.marketplaces`.
 
 ### 7. Upstream Timeout Handling

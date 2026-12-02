@@ -102,6 +102,18 @@ class BaseMarketplaceRule:
     store_icon_url: str | None = None
     # When True the rule's store name beats page-provided names (og:site_name, brand).
     store_name_overrides_page: bool = False
+    # When True ambiguous price/currency is dropped (both fields empty) instead of guessed.
+    strict_pricing: bool = False
+    # When True the service requires source and final links to identify the same product.
+    requires_product_url: bool = False
+
+    def matches_host(self, host: str) -> bool:
+        """Check the raw host (with ``www.``) of the link; by default every host is accepted."""
+        return True
+
+    def product_identity(self, url: str) -> str | None:
+        """Return a product identifier for the link, or None (default: unsupported)."""
+        return None
 
     def matches(self, domain: str) -> bool:
         """Check if rule matches domain or domain alias."""
@@ -245,8 +257,100 @@ class AmazonEsRule(BaseMarketplaceRule):
         return result
 
 
+_ALIEXPRESS_HOSTS = frozenset(
+    {
+        "aliexpress.com",
+        "www.aliexpress.com",
+        "ru.aliexpress.com",
+        "aliexpress.ru",
+        "www.aliexpress.ru",
+    }
+)
+_ALIEXPRESS_PRODUCT_PATH_RE = re.compile(
+    r"^/(?:item|i)/(?:[^/]+/)?(?P<pid>\d{8,20})\.html/?$", re.IGNORECASE
+)
+_ALIEXPRESS_VARIANT_KEYS = ("sku_id", "skuid")
+_ALIEXPRESS_VARIANT_VALUE_RE = re.compile(r"^\d{1,20}$")
+
+
+class AliExpressRule(BaseMarketplaceRule):
+    """AliExpress rule: five exact hosts, allowlist canonicalization of product links."""
+
+    domains: tuple[str, ...] = ("aliexpress.com", "ru.aliexpress.com", "aliexpress.ru")
+    store_name: str = "AliExpress"
+    store_icon_url: str | None = None
+    store_name_overrides_page: bool = True
+    strict_pricing: bool = True
+    requires_product_url: bool = True
+
+    def matches(self, domain: str) -> bool:
+        """Match the listed domains exactly (after stripping ``www.``); no other subdomains."""
+        if not domain:
+            return False
+        clean = domain.lower().strip()
+        if clean.startswith("www."):
+            clean = clean[4:]
+        return clean in self.domains
+
+    def matches_host(self, host: str) -> bool:
+        """Accept only the five in-scope raw hosts."""
+        return host.lower().strip() in _ALIEXPRESS_HOSTS
+
+    def product_identity(self, url: str) -> str | None:
+        """Return the numeric product id of an in-scope product link, else None."""
+        try:
+            parts = urlsplit((url or "").strip())
+            host = (parts.hostname or "").lower()
+            _ = parts.port  # raises ValueError on a malformed port
+        except ValueError:
+            return None
+        if host not in _ALIEXPRESS_HOSTS or parts.username or parts.password:
+            return None
+        match = _ALIEXPRESS_PRODUCT_PATH_RE.match(parts.path)
+        return match.group("pid") if match else None
+
+    def clean_url(self, url: str) -> str:
+        """Reduce a product link to https://www.aliexpress.com/item/<id>.html[?sku_id=<n>]."""
+        pid = self.product_identity(url)
+        if pid is None:
+            return super().clean_url(url)
+        query = parse_qsl(urlsplit(url.strip()).query, keep_blank_values=True)
+        sku: str | None = None
+        removed: list[str] = []
+        for key, val in query:
+            if (
+                sku is None
+                and key.lower() in _ALIEXPRESS_VARIANT_KEYS
+                and _ALIEXPRESS_VARIANT_VALUE_RE.match(val)
+            ):
+                sku = val
+            else:
+                removed.append(key)
+        result = urlunsplit(
+            (
+                "https",
+                "www.aliexpress.com",
+                f"/item/{pid}.html",
+                urlencode([("sku_id", sku)]) if sku else "",
+                "",
+            )
+        )
+        if removed:
+            logger.info(
+                "Cleaned %d parameter(s) from AliExpress URL",
+                len(removed),
+                extra={
+                    "event": "marketplace_url_cleaned",
+                    "url_domain": "aliexpress",
+                    "removed_params_count": len(removed),
+                    "removed_keys": removed,
+                },
+            )
+        return result
+
+
 # Always-on rules, consulted before snapshot rules so an external rules file cannot drop them.
-_BUILTIN_RULES: tuple[MarketplaceRule, ...] = (AmazonEsRule(),)
+_BUILTIN_RULES: tuple[MarketplaceRule, ...] = (AmazonEsRule(), AliExpressRule())
 
 _DEFAULT_RULES: tuple[MarketplaceRule, ...] = (
     OzonRule(),
@@ -268,6 +372,23 @@ _default_manager = MarketplaceRulesManager(
     default_snapshot=_DEFAULT_SNAPSHOT,
     rule_factory=ConfiguredMarketplaceRule.from_config,
 )
+
+
+def _raw_host(url_or_domain: str) -> str:
+    """Return the lowercase host as written (``www.`` kept) for a link or bare domain."""
+    text = url_or_domain.strip()
+    if "://" not in text:
+        return text.lower()
+    try:
+        return (urlsplit(text).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _host_accepted(rule: object, raw_host: str) -> bool:
+    """Apply the optional per-rule raw-host check; rules without it accept every host."""
+    check = getattr(rule, "matches_host", None)
+    return True if check is None else bool(check(raw_host))
 
 
 class MarketplaceRegistry:
@@ -309,6 +430,7 @@ class MarketplaceRegistry:
         if not url_or_domain:
             return None
         domain = extract_domain(url_or_domain)
+        raw_host = _raw_host(url_or_domain)
         if domain is None:
             # Only a bare domain may stand in for itself; a raw link may carry credentials.
             if "://" in url_or_domain or "@" in url_or_domain:
@@ -318,7 +440,11 @@ class MarketplaceRegistry:
             domain = domain[4:]
         snapshot = _default_manager.get_snapshot()
         for rule in (*_BUILTIN_RULES, *snapshot.rules):
-            if isinstance(rule, (BaseMarketplaceRule, MarketplaceRule)) and rule.matches(domain):
+            if (
+                isinstance(rule, (BaseMarketplaceRule, MarketplaceRule))
+                and rule.matches(domain)
+                and _host_accepted(rule, raw_host)
+            ):
                 logger.debug(
                     "Marketplace rule '%s' matched for domain %s",
                     rule.store_name,
@@ -350,6 +476,7 @@ class MarketplaceRegistry:
 
 
 __all__ = [
+    "AliExpressRule",
     "AmazonEsRule",
     "AvitoRule",
     "BaseMarketplaceRule",

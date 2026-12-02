@@ -31,7 +31,7 @@ class ExtractedMetadata:
     description: str | None = None
     image_url: str | None = None
     price: int | float | None = None
-    currency: str = DEFAULT_CURRENCY
+    currency: str | None = DEFAULT_CURRENCY
     store_name: str | None = None
     store_icon_url: str | None = None
     raw_html_title: str | None = None

@@ -1,0 +1,43 @@
+# Synthetic fixture (WISHENKA-411): hand-written, not recorded from the live site
+# Modelled on the typical OpenGraph + JSON-LD Product markup; no live request is made (anti-bot).
+version: 1
+marketplace: aliexpress
+scenario: product
+interactions:
+  - recorded_at: "2026-12-02T00:00:00Z"
+    request:
+      method: GET
+      uri: https://www.aliexpress.com/item/1005005123456789.html?sku_id=12000032123456
+      headers:
+        accept:
+          - text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8
+        accept-language:
+          - ru-RU,ru;q=0.9,en;q=0.8
+        user-agent:
+          - Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1
+      body: null
+    response:
+      status:
+        code: 200
+        message: OK
+      http_version: HTTP/1.1
+      headers:
+        content-type:
+          - text/html; charset=utf-8
+      body:
+        string: |
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <title>Wireless Bluetooth Earphones TWS - AliExpress</title>
+            <meta property="og:title" content="Wireless Bluetooth Earphones TWS">
+            <meta property="og:image" content="https://ae01.alicdn.com/kf/Sa1b2c3earphones.jpg">
+            <script type="application/ld+json">
+            {"@context":"https://schema.org","@type":"Product","name":"Wireless Bluetooth Earphones TWS","image":"https://ae01.alicdn.com/kf/Sa1b2c3earphones.jpg","offers":{"@type":"Offer","price":"23.99","priceCurrency":"USD"}}
+            </script>
+          </head>
+          <body>
+            <h1>Wireless Bluetooth Earphones TWS</h1>
+          </body>
+          </html>

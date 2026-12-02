@@ -270,13 +270,26 @@ def parse_price(raw_price: Any) -> int | None:
     return int_val if int_val > 0 else None
 
 
-def extract_currency(raw_text: Any) -> str | None:
-    """Extract normalized 3-letter ISO 4217 currency code from standalone or inline text."""
+_AMBIGUOUS_SYMBOLS = frozenset({"$", "¥", "￥"})
+_US_DOLLAR_RE = re.compile(r"(?i)\bus\s*\$")
+
+
+def extract_currency(raw_text: Any, *, allow_ambiguous_symbols: bool = True) -> str | None:
+    """Extract normalized 3-letter ISO 4217 currency code from standalone or inline text.
+
+    With ``allow_ambiguous_symbols=False`` (strict mode only) bare ``$`` / ``¥`` (which fit many
+    currencies) are not guessed; the explicit ``US $`` form is treated as USD, and explicit codes
+    or prefixes still resolve. In the default mode ``US $`` is resolved as a plain ``$``.
+    """
     if raw_text is None or isinstance(raw_text, (bool, int, float)):
         return None
     text = str(raw_text).strip()
     if not text:
         return None
+    if not allow_ambiguous_symbols:
+        if text in _AMBIGUOUS_SYMBOLS:
+            return None
+        text = _US_DOLLAR_RE.sub("USD ", text)
 
     lower = text.lower()
     if lower in CURRENCY_MAP:
@@ -297,9 +310,24 @@ def extract_currency(raw_text: Any) -> str | None:
             return CURRENCY_MAP[token]
 
     for symbol, iso_code in _INLINE_SYMBOL_CURRENCIES:
+        if not allow_ambiguous_symbols and symbol in _AMBIGUOUS_SYMBOLS:
+            continue
         if symbol in text:
             return iso_code
 
+    return None
+
+
+def explicit_currency(raw_currency: str | None, *, fallback_text: Any = None) -> str | None:
+    """Return a currency only when stated explicitly (never guessed from ``$``/``¥``).
+
+    Strict-mode helper: bare ``$`` / ``¥`` yield None, while ``US $`` is accepted as USD. Tries
+    ``raw_currency`` first, then ``fallback_text``.
+    """
+    for candidate in (raw_currency, fallback_text):
+        found = extract_currency(candidate, allow_ambiguous_symbols=False)
+        if found:
+            return found
     return None
 
 
@@ -448,6 +476,84 @@ def _is_amazon_es(base_url: str) -> bool:
         return False
 
 
+def _lookup_rule(base_url: str) -> Any:
+    """Return the marketplace rule for the URL (only used to read ``strict_pricing``)."""
+    try:
+        # Lazy import: marketplaces imports this module (circular dependency).
+        from wishenka.items.marketplaces import MarketplaceRegistry
+
+        return MarketplaceRegistry.get_rule(base_url)
+    except ImportError:
+        # Only the import can legitimately fail here; get_rule itself never raises on bad input.
+        return None
+
+
+_LIST_PRICE_SUFFIXES = ("listprice", "strikethroughprice", "srp", "msrp")
+_PRICE_FIELDS = ("price", "lowPrice", "highPrice", "minPrice", "maxPrice")
+
+
+def _is_list_price_spec(node: Any) -> bool:
+    """Return True for a priceSpecification describing a list/strikethrough price."""
+    price_type = node.get("priceType") if isinstance(node, dict) else None
+    return isinstance(price_type, str) and price_type.lower().endswith(_LIST_PRICE_SUFFIXES)
+
+
+def _drop_list_prices(node: Any, _depth: int = 0) -> Any:
+    """Return a copy of an offers tree without list/strikethrough price specifications."""
+    if _depth > 16:
+        return None
+    if isinstance(node, list):
+        return [_drop_list_prices(item, _depth + 1) for item in node[:200]]
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for key, val in node.items():
+            if key == "priceSpecification":
+                items = val if isinstance(val, list) else [val]
+                kept = [
+                    _drop_list_prices(i, _depth + 1) for i in items if not _is_list_price_spec(i)
+                ]
+                if kept:
+                    out[key] = kept if isinstance(val, list) else kept[0]
+            else:
+                out[key] = _drop_list_prices(val, _depth + 1)
+        return out
+    return node
+
+
+def _offers_price_is_ambiguous(offers_node: Any) -> bool:
+    """Return True when an offers tree carries more than one distinct actual price."""
+    prices: set[Any] = set()
+    stack: list[tuple[Any, int]] = [(_drop_list_prices(offers_node), 0)]
+    seen = 0
+    while stack and seen < 200:
+        node, depth = stack.pop()
+        seen += 1
+        if depth > 16:
+            continue
+        if isinstance(node, list):
+            stack.extend((item, depth + 1) for item in node)
+        elif isinstance(node, dict):
+            for field in _PRICE_FIELDS:
+                raw = node.get(field)
+                price = parse_decimal_price(raw) if raw is not None else None
+                if price is not None:
+                    prices.add(price)
+            for key in ("offers", "priceSpecification"):
+                if node.get(key) is not None:
+                    stack.append((node[key], depth + 1))
+    return len(prices) > 1
+
+
+def _log_strict_price_event(event: str, url_domain: str | None, reason: str) -> None:
+    """Log a strict-pricing decision (DEBUG); carries the domain and a reason enum, never values."""
+    logger.debug(
+        "Strict pricing decision %s for domain %s",
+        reason,
+        url_domain,
+        extra={"event": event, "url_domain": url_domain, "reason": reason},
+    )
+
+
 def _amazon_price_text(soup: Any) -> str | None:
     """Return the single unambiguous main price text, or None when absent or ambiguous."""
     texts: list[str] = []
@@ -529,6 +635,8 @@ class HtmlMetadataExtractor:
         )
 
         soup = BeautifulSoup(html, "html.parser")
+        strict = bool(getattr(_lookup_rule(base_url), "strict_pricing", False))
+        price_blocked = False
 
         title: str | None = None
         description: str | None = None
@@ -586,14 +694,30 @@ class HtmlMetadataExtractor:
                             brand_name = b.get("name")
                         elif b:
                             brand_name = str(b)
-                    if price_raw is None and prod.get("offers") is not None:
+                    if price_raw is None and not price_blocked and prod.get("offers") is not None:
+                        offers = prod["offers"]
+                        if strict and _offers_price_is_ambiguous(offers):
+                            price_blocked = True
+                            _log_strict_price_event(
+                                "strict_price_dropped", url_domain, "ambiguous_price"
+                            )
+                            continue
+                        if strict:
+                            pruned = _drop_list_prices(offers)
+                            if pruned != offers:
+                                _log_strict_price_event(
+                                    "strict_list_price_ignored", url_domain, "list_price_ignored"
+                                )
+                            offers = pruned
                         extracted_price, extracted_curr = cls._extract_offer_pricing(
-                            prod["offers"],
+                            offers,
                             url_domain=url_domain,
                         )
                         if extracted_price is not None:
                             price_raw = extracted_price
-                            currency_raw = extracted_curr or extract_currency(extracted_price)
+                            currency_raw = extracted_curr or (
+                                None if strict else extract_currency(extracted_price)
+                            )
                 logger.debug(
                     "JSON-LD product metadata extracted for domain %s",
                     url_domain,
@@ -624,7 +748,7 @@ class HtmlMetadataExtractor:
             og_img = soup.select_one('meta[property="og:image"], meta[property="og:image:url"]')
             image_url = _get_attr(og_img, "content")
 
-        if price_raw is None:
+        if price_raw is None and not price_blocked:
             og_price = soup.select_one(
                 'meta[property="product:price:amount"], meta[property="og:price:amount"], '
                 'meta[name="product:price:amount"], meta[name="og:price:amount"]'
@@ -662,7 +786,7 @@ class HtmlMetadataExtractor:
             micro_img = soup.select_one('[itemprop="image"]')
             image_url = _get_attr(micro_img, "src") or _get_attr(micro_img, "content")
 
-        if price_raw is None:
+        if price_raw is None and not price_blocked:
             micro_price = soup.select_one('[itemprop="price"]')
             price_raw = _get_attr(micro_price, "content") or _get_text(micro_price)
 
@@ -720,11 +844,21 @@ class HtmlMetadataExtractor:
             if decimal_price is not None and decimal_price.is_integer()
             else decimal_price
         )
-        normalized_curr = normalize_currency(
-            currency_raw,
-            fallback_text=price_raw,
-            default_currency="EUR" if is_amazon else DEFAULT_CURRENCY,
-        )
+        normalized_curr: str | None
+        if strict:
+            normalized_curr = explicit_currency(currency_raw, fallback_text=price_raw)
+            if parsed_price is None or normalized_curr is None:
+                if parsed_price is not None:
+                    _log_strict_price_event(
+                        "strict_price_dropped", url_domain, "ambiguous_currency"
+                    )
+                parsed_price, normalized_curr = None, None
+        else:
+            normalized_curr = normalize_currency(
+                currency_raw,
+                fallback_text=price_raw,
+                default_currency="EUR" if is_amazon else DEFAULT_CURRENCY,
+            )
         resolved_image = urljoin(base_url, image_url.strip()) if image_url else None
         store = derive_store_name(base_url, og_site_name=og_site_name, brand=brand_name)
 

@@ -1,0 +1,39 @@
+# Synthetic fixture (WISHENKA-411): hand-written, not recorded from the live site
+# Hand-written AliExpress anti-bot (403) page; 200 OK variants are exercised inline in tests/test_aliexpress_support.py.
+version: 1
+marketplace: aliexpress
+scenario: antibot
+interactions:
+  - recorded_at: "2026-12-02T00:00:00Z"
+    request:
+      method: GET
+      uri: https://www.aliexpress.com/item/1005005123456789.html
+      headers:
+        accept:
+          - text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8
+        accept-language:
+          - ru-RU,ru;q=0.9,en;q=0.8
+        user-agent:
+          - Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1
+      body: null
+    response:
+      status:
+        code: 403
+        message: Forbidden
+      http_version: HTTP/1.1
+      headers:
+        content-type:
+          - text/html; charset=utf-8
+      body:
+        string: |
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <title>Captcha Interception</title>
+          </head>
+          <body>
+            <div id="nocaptcha">Sorry, we have detected unusual traffic from your network.</div>
+            <script>window._config_ = {"action": "captcha", "x5secdata": "synthetic"};</script>
+          </body>
+          </html>
