@@ -984,7 +984,13 @@ def test_builtin_rules_keep_previous_order() -> None:
 
 
 def test_builtin_rules_end_with_temu_rule() -> None:
-    assert _builtin_rule_names() == ["AmazonEsRule", "AliExpressRule", "TemuRule", "MiraviaRule"]
+    assert _builtin_rule_names() == [
+        "AmazonEsRule",
+        "AliExpressRule",
+        "TemuRule",
+        "MiraviaRule",
+        "ElCorteInglesRule",
+    ]
 
 
 def test_external_rules_file_does_not_remove_temu_rule(tmp_path: Path) -> None:

@@ -107,6 +107,14 @@ The `wishenka.items` package and its integration with `wishenka.wishlists` imple
      links, and applies bound-offer strict price and currency extraction with nullable `currency`
      support (see sections 2, 5, and 6). Other Miravia hosts and subdomains are not supported and
      keep their previous behavior.
+   - Supported international store: **El Corte Inglés** (`WISHENKA-414`), an always-on built-in
+     rule for exactly two hosts (`elcorteingles.es`, `www.elcorteingles.es`) without ports or
+     credentials that recognizes retail (`A<digits>`), marketplace (`MP_<id>`), and supermarket
+     (`/supermercado/.../<digits>`) product paths, keeps an allowlist of variant/seller query
+     parameters (`seller`, `color`, `talla`, `size`, `sku`, `sku_id`, `variant`, `offer`),
+     canonicalizes product links to `https://www.elcorteingles.es/...`, and applies strict price
+     and currency extraction (see sections 2, 5, and 6). Other El Corte Inglés hosts and
+     subdomains are not supported and keep their previous behavior.
    - Resolves canonical store names and platform aliases (e.g. `wb.ru` $\rightarrow$ `Wildberries`, `m.avito.ru` $\rightarrow$ `Авито`).
 3. **Server-Side Request Forgery (SSRF) Defense**:
    - Multi-layered defense-in-depth driven by an immutable [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L49-L77) resolved from [`Settings`](file:///home/src/wishenka/config.py#L68-L205) (`WISHENKA_SSRF_*` environment variables / `.env`), preventing outbound calls to internal infrastructure, local loops, cloud metadata services, and unroutable addresses:
@@ -246,19 +254,19 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
         the `marketplace_url_cleaned` `INFO` log with `removed_params_count` and `removed_keys`
         when `removed` is non-empty (using `label or self.store_name` in the log message).
     - **Single-pass `_identify` -> `clean_url` pattern (`WISHENKA-465`)**:
-      - `AmazonEsRule`, `AliExpressRule`, `TemuRule`, and `MiraviaRule` all declare
-        `exact_domain_match = True` and `allowed_hosts` (`_AMAZON_ES_HOSTS`, `_ALIEXPRESS_HOSTS`,
-        `_TEMU_HOSTS`, `_MIRAVIA_HOSTS`).
+      - `AmazonEsRule`, `AliExpressRule`, `TemuRule`, `MiraviaRule`, and `ElCorteInglesRule` all
+        declare `exact_domain_match = True` and `allowed_hosts` (`_AMAZON_ES_HOSTS`,
+        `_ALIEXPRESS_HOSTS`, `_TEMU_HOSTS`, `_MIRAVIA_HOSTS`, `_ELCORTEINGLES_HOSTS`).
       - `AmazonEsRule.clean_url` delegates authority/host validation, `th`/`psc` variant filtering
         (`dedup_as_removed=False`), and logging to `_parse_allowed_url`, `_filter_variant_params`,
         and `_log_url_cleaned`.
-      - `AliExpressRule`, `TemuRule`, and `MiraviaRule` each implement a single-pass
-        `_identify(url)` helper returning the parsed product identity together with the query/path
-        state so both `product_identity(url)` and `clean_url(url)` perform one parse and validation
-        pass (`AliExpressRule` and `TemuRule` also use `_parse_allowed_url`,
-        `_filter_variant_params`, and `_log_url_cleaned`; `MiraviaRule` uses `_log_url_cleaned` and
-        still shares `_temu_slug_is_safe` with `TemuRule`, tracked for renaming in
-        `WISHENKA-471`).
+      - `AliExpressRule`, `TemuRule`, `MiraviaRule`, and `ElCorteInglesRule` each implement a
+        single-pass `_identify(url)` helper returning the parsed product identity together with the
+        query/path state so both `product_identity(url)` and `clean_url(url)` perform one parse and
+        validation pass (`AliExpressRule`, `TemuRule`, and `ElCorteInglesRule` also use
+        `_parse_allowed_url`, `_filter_variant_params`, and `_log_url_cleaned`; `MiraviaRule` uses
+        `_log_url_cleaned` and still shares `_temu_slug_is_safe` with `TemuRule`, tracked for
+        renaming in `WISHENKA-471`).
     - The service reads these through `isinstance(rule, BaseMarketplaceRule)`, so a rule object
       that is not a `BaseMarketplaceRule` subclass never triggers the product-link checks.
 - **Configured & Standard Marketplace Rules**:
@@ -414,6 +422,45 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - **Logging**: when denylisted parameters are removed, `marketplace_url_cleaned` is logged with
       `url_domain="miravia"`, `removed_params_count`, and `removed_keys`.
     - **Idempotence**: cleaning an already cleaned link returns it unchanged.
+  - **El Corte Inglés (`ElCorteInglesRule`, `WISHENKA-414`)**: `("elcorteingles.es",)`, store name
+    `"El Corte Inglés"`, `store_name_overrides_page = True`, `strict_pricing = True`,
+    `requires_product_url = True`, `exact_domain_match = True`,
+    `allowed_hosts = frozenset({"elcorteingles.es", "www.elcorteingles.es"})`. Like the other
+    built-in rules, it is not part of `_DEFAULT_RULES` (see *Always-on built-in rules* below).
+    - **Hosts (exactly two)**: `elcorteingles.es` and `www.elcorteingles.es` (case-insensitive),
+      with no port and no credentials (`exact_domain_match=True` and `allowed_hosts` enforced via
+      `_parse_allowed_url` / `matches_host`). Any other subdomain (such as `m.elcorteingles.es` or
+      `www.www.elcorteingles.es`), trailing-dot host, other TLD, or URL with a port or credentials
+      is out of scope and keeps generic behavior.
+    - **Accepted inputs & path validation**:
+      - Raw URL length must be `<= 4096` and contain only printable ASCII (`[\x21-\x7e]+`); scheme
+        must be `http` or `https`, with no port and no `;params`.
+      - Path must start with `/`, must not be `/`, must not match `_ELCORTEINGLES_BAD_PATH_RE`
+        (backslashes, malformed `%`-escapes, or encoded control characters), and every segment must
+        be non-empty and free of `..`, `.`, `/`, and `\` after `unquote_to_bytes`.
+      - Final segment must match one of three product path shapes:
+        - **Retail**: `^A(?P<id>[0-9]{6,20})(?:-[A-Za-z0-9_.~%-]+)?\Z` (identity `A<id>`).
+        - **Marketplace**: `^MP_(?P<id>[A-Za-z0-9_]{4,40})(?:-[A-Za-z0-9_.~%-]+)?\Z` (identity
+          `MP_<id>`).
+        - **Supermarket**: `^(?P<id>[0-9]{8,20})(?:-[A-Za-z0-9_.~%-]+)?\Z` when the first path
+          segment is `supermercado` (case-insensitive; identity `SM:<id>`).
+    - **Variant/seller allowlist & canonicalization**:
+      - Only allowlisted keys (`_ELCORTEINGLES_VARIANT_KEYS`: `seller`, `color`, `talla`, `size`,
+        `sku`, `sku_id`, `variant`, `offer`, matched case-insensitively) whose values match
+        `[A-Za-z0-9_.-]{1,64}` (`_ELCORTEINGLES_VARIANT_VAL_RE`) survive; duplicate keys are
+        deduplicated (`dedup_as_removed=True`) and all other parameters (`utm_*`, `gclid`,
+        `fbclid`, etc.) are stripped.
+      - Canonicalizes in-scope product links to
+        `https://www.elcorteingles.es<normalized_path>[?<kept>]` (scheme forced to `https`, host
+        forced to `www.elcorteingles.es`, fragment dropped).
+    - **Product identity**: `product_identity` returns `f"{pid}?{urlencode(kept)}"` when variant
+      parameters are retained, otherwise `pid`, and `None` for any non-matching or invalid URL.
+    - **Generic fallback**: a link on `elcorteingles.es` / `www.elcorteingles.es` without a
+      recognized product path, with credentials, or with a malformed port falls back to
+      `super().clean_url(url)` and degrades with `not_a_product_link` before network I/O.
+    - **Logging**: when parameters are removed, `marketplace_url_cleaned` is logged with
+      `url_domain="elcorteingles"`, `removed_params_count`, and `removed_keys`.
+    - **Idempotence**: cleaning an already canonical link returns it unchanged.
 - **External Rules Schema & Hot-Reload Manager ([`wishenka/items/rules_config.py`](file:///home/src/wishenka/items/rules_config.py))**:
   - **Pydantic v2 Schemas** (`ConfigDict(frozen=True, extra="forbid")`):
     - [`MarketplaceRulesFileConfig`](file:///home/src/wishenka/items/rules_config.py#L168-L177): `version: Literal[1] = 1`, `tracking: TrackingConfig`, `marketplaces: tuple[MarketplaceRuleConfig, ...]` (defaults to `DEFAULT_MARKETPLACE_CONFIGS`).
@@ -427,14 +474,15 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - `configure(path)` loads initial rules (or resets to defaults when `path` is `None`/blank). `reload_if_changed()` compares `(st_mtime_ns, st_size, st_ino)` via `os.stat` (skipping unchanged files and repeated failed stat signatures), and `reload()` forces a reload.
     - Fault tolerance: on `OSError`, `yaml.YAMLError`, `json.JSONDecodeError`, `ValueError`, or `ValidationError`, preserves the last valid `MarketplaceRulesSnapshot` (or built-in defaults on initial load failure) and logs `marketplace_rules_load_failed` / `marketplace_rules_reload_failed`.
 - **Always-on built-in rules (`_BUILTIN_RULES`)**:
-  - `_BUILTIN_RULES = (AmazonEsRule(), AliExpressRule(), TemuRule(), MiraviaRule())` is consulted by
-    `MarketplaceRegistry.get_rule` before the snapshot rules. It is independent of the active
-    `MarketplaceRulesSnapshot`, so `MarketplaceRegistry.configure(path)` with an external rules
-    file, a reload or a failed reload cannot remove Amazon.es, AliExpress, Temu or Miravia
-    support. The rules are not configurable through the external file (hosts, parameter allowlists/denylists,
-    path patterns and store names are constants in the code).
+  - `_BUILTIN_RULES = (AmazonEsRule(), AliExpressRule(), TemuRule(), MiraviaRule(), ElCorteInglesRule())`
+    is consulted by `MarketplaceRegistry.get_rule` before the snapshot rules. It is independent of
+    the active `MarketplaceRulesSnapshot`, so `MarketplaceRegistry.configure(path)` with an external
+    rules file, a reload or a failed reload cannot remove Amazon.es, AliExpress, Temu, Miravia or
+    El Corte Inglés support. The rules are not configurable through the external file (hosts,
+    parameter allowlists/denylists, path patterns and store names are constants in the code).
   - Because the built-in rules are consulted first, an external file entry that lists
-    `amazon.es`, `aliexpress.com`, `temu.com` or `miravia.es` never takes precedence over them.
+    `amazon.es`, `aliexpress.com`, `temu.com`, `miravia.es` or `elcorteingles.es` never takes
+    precedence over them.
 - **Registry [`MarketplaceRegistry`](file:///home/src/wishenka/items/marketplaces.py#L205-L281)**:
   - Facade over `_default_manager` providing `get_manager()`, `configure(path)`, `reload()`, `reload_if_changed()`, `reset_to_defaults()`, `register(rule)` (appends in-process extra rules preserved across snapshot reloads), `get_rule(url_or_domain)`, `clean_url(url)`, and `derive_store_name(url_or_domain)`.
   - Logs `marketplace_rule_matched` (at `DEBUG`) upon successful rule dispatch.
@@ -928,7 +976,7 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
   - For `PLAIN_TEXT`, returns manual entry preview immediately without network activity.
   - For `EXPLICIT_URL`, `IMPLICIT_URL`, and `COMPOSITE_SHARE`, first rejects a link that is `url_truncated` or for which [`sanitize_link`](file:///home/src/wishenka/items/ssrf.py#L123-L129) returns `None` (see *Rejected links* below).
   - Otherwise cleans the link with `MarketplaceRegistry.clean_url` (tracking parameters, plus rule-specific canonicalization such as Amazon.es) and applies `sanitize_link` to the result. Every `ItemPreviewDTO.url`, including success, comes from that sanitized link, as do the initial `url_domain` and `store_name`. The fetch and the cache key keep the original link, so a link with credentials is still blocked (`ssrf_blocked`).
-  - **Product-link guard (`WISHENKA-411`)**: the service looks up the rule for the cleaned link. When it is a `BaseMarketplaceRule` with `requires_product_url` (AliExpress, Temu, Miravia), the source product id is `product_identity(cleaned link)`; the resulting non-product and redirect checks are described under *Product-link checks*. Other stores are unaffected. When `require_bound_offer` is `True` (Miravia) and `target_url != response_url` after redirects, `ItemPreviewService` also clears extracted `price` and `currency` to `None` and logs `bound_offer_price_cleared` (`INFO`, `reason="response_url_mismatch"`).
+  - **Product-link guard (`WISHENKA-411`)**: the service looks up the rule for the cleaned link. When it is a `BaseMarketplaceRule` with `requires_product_url` (AliExpress, Temu, Miravia, El Corte Inglés), the source product id is `product_identity(cleaned link)`; the resulting non-product and redirect checks are described under *Product-link checks*. Other stores are unaffected. When `require_bound_offer` is `True` (Miravia) and `target_url != response_url` after redirects, `ItemPreviewService` also clears extracted `price` and `currency` to `None` and logs `bound_offer_price_cleared` (`INFO`, `reason="response_url_mismatch"`).
   - After a response (success, anti-bot, HTTP error or metadata parsing failure), `url_domain` and `store_name` are derived from the host of the final response URL after redirects, falling back to the values from the sanitized link. On success, `extracted.store_name` from the page takes priority.
 - **Rejected links (`fallback_reason="invalid_url"`)**:
   - Returned before `clean_url`, the cache and any network access: `url=None`, `store_name=None`, `is_fallback=True`, and `title=classification.residual_text` (`None` for a truncated link).
@@ -950,6 +998,7 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
     - AliExpress anti-bot pages (`WISHENKA-411`): `_____tmd_____` (punish page path and element id), `x5secdata` and `baxia-dialog`. These tokens come from general descriptions of AliExpress protection and were not confirmed against a real response (see *Known limitations of AliExpress support*).
     - Temu (`WISHENKA-412`): **no Temu-specific signatures were added.** Temu protection is detected only by an HTTP `403`/`429`/`503` status or by the generic signatures above. A `200 OK` protection page without any known token is processed as a normal page and, because the raw `<title>` is used, yields a junk title with an empty price (see *Known limitations of Temu support*).
     - Miravia (`WISHENKA-413`): **no Miravia-specific signatures were added.** Protection is detected only by HTTP `403`/`429`/`503` or the generic signatures above; fallback previews keep `currency=None` and `price=None`.
+    - El Corte Inglés (`WISHENKA-414`): **no El Corte Inglés-specific signatures were added.** Protection is detected only by HTTP `403`/`429`/`503` or the generic signatures above.
     - Amazon robot-check pages (`WISHENKA-410`): `validatecaptcha` (the `/errors/validateCaptcha` form), `api-services-support@amazon`, `enter the characters you see below` (English) and `introduce los caracteres` (Spanish). Matching is a case-insensitive substring search over the body.
   - Intercepts challenges (both on `403`/`429`/`503` and `200 OK` HTML challenge pages) and emits `item_preview_anti_bot` and `anti_bot_challenge_detected` logs (including `status_code=200` for `200 OK` challenges), returning an `ItemPreviewDTO` with `is_fallback=True`, `fallback_reason="anti_bot_challenge"`, `store_name`, and `title=classification.residual_text` (preventing challenge page `<title>` text from leaking into wish titles).
 - **Comprehensive Exception Trap**:
@@ -959,7 +1008,7 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
   - Web cassette testbench errors ([`CassetteError`](file:///home/src/wishenka/items/exceptions.py#L71) / [`CassetteMissError`](file:///home/src/wishenka/items/exceptions.py#L75)): explicitly re-raised (`except CassetteError: raise`) so unrecorded requests in offline `REPLAY` mode fail immediately instead of being masked as `fallback_reason="http_error"`.
   - Other network / HTTP errors: `fallback_reason="http_error"`.
   - A truncated or uncleanable link never reaches these handlers: `fallback_reason="invalid_url"` (see *Rejected links* above).
-  - AliExpress, Temu, and Miravia product-link checks: `fallback_reason="not_a_product_link"` and `"redirected_off_product"` (see *Product-link checks* above).
+  - AliExpress, Temu, Miravia, and El Corte Inglés product-link checks: `fallback_reason="not_a_product_link"` and `"redirected_off_product"` (see *Product-link checks* above).
 - Prevents unhandled 500 errors and ensures Telegram Mini App users always retain access to a functional manual wish entry form, with the residual title and sanitized URL when available.
 
 #### Pooled requests and preview cache
@@ -1281,7 +1330,7 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
     into an explicit non-network `PreviewTransportConfig`. Normal preview still validates DNS.
     Recording and refresh use a separate pinned direct path and reject custom recorder transports.
 - **Reference Marketplace Cassette Catalog (`tests/cassettes/marketplaces/`)**:
-  - Contains 18 reference YAML cassettes: 10 sanitized cassettes covering the top-5 Russian marketplaces and 8 synthetic cassettes (Amazon.es, AliExpress, Temu, and Miravia, 2 each), across two scenarios (`product` and `antibot`) for 9 stores:
+  - Contains 20 reference YAML cassettes: 10 sanitized cassettes covering the top-5 Russian marketplaces and 10 synthetic cassettes (Amazon.es, AliExpress, Temu, Miravia, and El Corte Inglés, 2 each), across two scenarios (`product` and `antibot`) for 10 stores:
     - **Ozon**: `ozon_product.yaml` (`200 OK` JSON-LD `Product` + OpenGraph), `ozon_antibot.yaml` (`403 Forbidden` Cloudflare / «Доступ ограничен»).
     - **Wildberries**: `wildberries_product.yaml` (`200 OK` JSON-LD `@graph` + `AggregateOffer`), `wildberries_antibot.yaml` (`403 Forbidden` Qrator / `qrator_jsid` / «Проверка браузера»).
     - **Yandex Market**: `yandex_market_product.yaml` (`200 OK` OpenGraph + JSON-LD), `yandex_market_antibot.yaml` (`200 OK` Yandex SmartCaptcha `<title>Почти готово...</title>` / `smartcaptcha`).
@@ -1291,6 +1340,7 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
     - **AliExpress** (`WISHENKA-411`, synthetic): `aliexpress_product.yaml` (`200 OK`, request `https://www.aliexpress.com/item/1005005123456789.html?sku_id=12000032123456`, OpenGraph plus JSON-LD `Product` with `Offer` price `23.99` / `USD`), `aliexpress_antibot.yaml` (`403 Forbidden`, request `https://www.aliexpress.com/item/1005005123456789.html`, "Captcha Interception" page with an `x5secdata` token). Both are hand-written, not recorded from the live site (header comment in each file). The request URIs are the canonical form, because the preview service requests the canonical link and the cassette matches on the request URI. The `200 OK` challenge pages (`x5secdata`, `_____tmd_____`, `baxia-dialog`), the `503` page and all redirect cases are built inline in `tests/test_aliexpress_support.py`, not stored as cassettes. Do not run `--mode refresh` on them blindly; recording a real cassette from a dirty AliExpress link would also produce a URI the service never requests (see *Known limitations of AliExpress support*).
     - **Temu** (`WISHENKA-412`, synthetic): `temu_product.yaml` (`200 OK`, request `https://www.temu.com/x-g-601099512345678.html?sku_id=17592186044416`, OpenGraph plus JSON-LD `Product` with `Offer` price `14.99` / `USD`), `temu_antibot.yaml` (`403 Forbidden`, request `https://www.temu.com/slug-g-601099512345678.html`). Both are hand-written, not recorded from the live site (header comment in each file; the real site is bot-protected). The request URIs are the canonical form, because the preview service requests the canonical link and the cassette matches on the request URI. All redirect, `200 OK` protection-page and preview-cache cases are built inline in `tests/test_temu_support.py`, not stored as cassettes. Do not run `--mode refresh` on them blindly; recording a real cassette from a dirty Temu link would also produce a URI the service never requests (see *Known limitations of Temu support*).
     - **Miravia** (`WISHENKA-413`, synthetic): `miravia_product.yaml` (`200 OK`, request `https://miravia.es/es/p/x-i1234567890-s9876543210.html`, OpenGraph plus JSON-LD `Product` with `Offer` `url` matching the request URI, `price` `"14.99"`, `priceCurrency` `"EUR"`), `miravia_antibot.yaml` (`403 Forbidden`, request `https://www.miravia.es/p/slug-i1234567890.html`). Both are hand-written synthetic fixtures, not recorded from the live site. All redirect, query-denylist, `200 OK` protection-page, and currency-null cases are built inline in `tests/test_miravia_support.py` and `tests/test_miravia_currency_repro.py`. Do not run `--mode refresh` on them blindly (see *Known limitations of Miravia support*).
+    - **El Corte Inglés** (`WISHENKA-414`, synthetic): `elcorteingles_product.yaml` (`200 OK`, request `https://www.elcorteingles.es/electronica/A54773733-auriculares/`, OpenGraph plus JSON-LD `Product` with `Offer` `price` `"199.99"`, `priceCurrency` `"EUR"`), `elcorteingles_antibot.yaml` (`403 Forbidden`, request `https://www.elcorteingles.es/electronica/A54773733-auriculares/`, `"Access Denied"`). Both are hand-written synthetic fixtures, not recorded from the live site (the real site is bot-protected). All redirect, variant-allowlist, Spanish EUR pricing, and `200 OK` protection-page cases are built inline in `tests/test_elcorteingles_support.py`. Do not run `--mode refresh` on them blindly (see *Known limitations of El Corte Inglés support*).
 - **CLI Audit & Recording Utility (`python -m wishenka.items.cassettes`)**:
   - `--verify` (or `--mode replay`): Verifies all `*.yaml` cassettes in `--cassettes-dir` offline through `ItemPreviewService.fetch_preview`, asserting that `product` cassettes resolve with `is_fallback=False` and `antibot` cassettes degrade gracefully with `is_fallback=True`.
   - `--mode record|refresh --url <url> --output <path>` records or refreshes a cassette
@@ -1991,7 +2041,7 @@ chain without network or global DNS-cache changes. Missing interactions raise `C
 CLI commands for offline cassette verification and controlled recording/refresh:
 
 ```bash
-# Verify all 18 reference marketplace cassettes offline (product + antibot for 9 stores)
+# Verify all 20 reference marketplace cassettes offline (product + antibot for 10 stores)
 python -m wishenka.items.cassettes --verify
 
 # Record or refresh a single marketplace cassette with automatic header/cookie/URI sanitization
@@ -2144,12 +2194,12 @@ All events are logged via structured extra dictionaries under logger names `"wis
 
 | Event Name | Level | Key Context Fields | Trigger Condition |
 | :--- | :---: | :--- | :--- |
-| `marketplace_url_cleaned` | `INFO` | `url_domain`, `removed_params_count`, `removed_keys` | Stripped marketing tracking parameters from URL before fetch. `url_domain` is `null` when no host can be determined. The Temu rule (`WISHENKA-412`) logs it with `url_domain="temu"` (kept `goods_id` not listed as removed); the Miravia rule (`WISHENKA-413`) logs it with `url_domain="miravia"` for stripped `utm_*`, `gclid`, and `fbclid` keys. |
+| `marketplace_url_cleaned` | `INFO` | `url_domain`, `removed_params_count`, `removed_keys` | Stripped marketing tracking parameters from URL before fetch. `url_domain` is `null` when no host can be determined. The Temu rule (`WISHENKA-412`) logs it with `url_domain="temu"` (kept `goods_id` not listed as removed); the Miravia rule (`WISHENKA-413`) logs it with `url_domain="miravia"` for stripped `utm_*`, `gclid`, and `fbclid` keys; the El Corte Inglés rule (`WISHENKA-414`) logs it with `url_domain="elcorteingles"` for stripped non-allowlisted or duplicate keys. |
 | `marketplace_rule_matched` | `DEBUG` | `store_name`, `url_domain` | Target URL matched a registered marketplace rule. |
 | `amazon_fallback_applied` | `DEBUG` | `url_domain`, `filled_fields` (subset of `title`, `price`, `image`) | Amazon.es fallback layer ran for an Amazon.es page. Emitted on every Amazon.es extraction, with an empty `filled_fields` when nothing was filled. No values are logged. |
 | `amazon_price_ambiguous` | `DEBUG` | `candidates_count`, `is_range` | Amazon.es price skipped: several candidates or a single price range. Not emitted when there is no candidate. |
 | `amazon_fallback_skipped` | `WARNING` | — (traceback attached) | Unexpected exception inside the Amazon.es fallback; the layer is skipped and extraction continues. |
-| `strict_price_dropped` | `DEBUG` | `url_domain`, `reason` (`ambiguous_price` or `ambiguous_currency`) | Strict pricing (AliExpress, `WISHENKA-411`; Temu, `WISHENKA-412`; Miravia, `WISHENKA-413`) emptied price and currency: several distinct offer prices, or a price without an explicit currency. No values are logged. |
+| `strict_price_dropped` | `DEBUG` | `url_domain`, `reason` (`ambiguous_price` or `ambiguous_currency`) | Strict pricing (AliExpress, `WISHENKA-411`; Temu, `WISHENKA-412`; Miravia, `WISHENKA-413`; El Corte Inglés, `WISHENKA-414`) emptied price and currency: several distinct offer prices, or a price without an explicit currency. No values are logged. |
 | `strict_list_price_ignored` | `DEBUG` | `url_domain`, `reason="list_price_ignored"` | Strict pricing removed a list, strikethrough, SRP or MSRP `priceSpecification` before reading the price. No values are logged. |
 | `bound_offer_price_dropped` | `DEBUG` | `url_domain`, `reason` (`query_or_fragment`, `jsonld_budget_or_depth`, `jsonld_parse_error`, `product_or_offer_unbound`, `offer_url_or_value_invalid`) | Bound-offer pricing (`require_bound_offer=True`, Miravia `WISHENKA-413`) rejected price/currency extraction. No values are logged. |
 | `bound_offer_price_cleared` | `INFO` | `url_domain`, `reason="response_url_mismatch"` | `ItemPreviewService` cleared bound-offer `price` and `currency` because `target_url != response_url` after redirects (`WISHENKA-413`). |
@@ -2448,6 +2498,13 @@ In accordance with security requirements:
 - **Shared marketplace debt**: off-list redirect target body download ([WISHENKA-457](https://pypost.atlassian.net/browse/WISHENKA-457)), opt-in strict pricing ([WISHENKA-458](https://pypost.atlassian.net/browse/WISHENKA-458)), non-Miravia degraded DTO `RUB` defaults ([WISHENKA-459](https://pypost.atlassian.net/browse/WISHENKA-459)), and AliExpress/Amazon.es input validation ([WISHENKA-462](https://pypost.atlassian.net/browse/WISHENKA-462)).
 - **Tests**: `tests/test_miravia_support.py` (`pytest.mark.timeout(15)`) and `tests/test_miravia_currency_repro.py` (`pytest.mark.timeout(30)`) cover Miravia URL recognition, denylist cleaning, bound-offer strict pricing, nullable currency propagation, API/web/bot empty-currency handling, and compatibility guards.
 
+### 5f. Known limitations of El Corte Inglés support (`WISHENKA-414`)
+- **Unverified live El Corte Inglés URLs, variant query keys, short-link domains, and HTML/JSON-LD markup**: because `elcorteingles.es` uses Cloudflare/Akamai anti-bot protection, both El Corte Inglés cassettes (`elcorteingles_product.yaml`, `elcorteingles_antibot.yaml`) are synthetic hand-written fixtures, and the retail (`A<digits>`), marketplace (`MP_<id>`), and supermarket (`/supermercado/.../<digits>`) regexes plus `_ELCORTEINGLES_VARIANT_KEYS` (`seller`, `color`, `talla`, `size`, `sku`, `sku_id`, `variant`, `offer`) are not verified against live responses. Unrecognized product paths or separate short-link/share domains degrade safely to `not_a_product_link` or `redirected_off_product`, and pages lacking structured data or using JS-rendered pricing degrade to manual entry (`price=None`). Tracked in [WISHENKA-472](https://pypost.atlassian.net/browse/WISHENKA-472).
+- **Variant query parameter order sensitivity and strict value alphabet**: `ElCorteInglesRule.product_identity` preserves input parameter order in `f"{pid}?{urlencode(kept)}"`, so server-side parameter reordering on redirect triggers `redirected_off_product`, and `_ELCORTEINGLES_VARIANT_VAL_RE` (`[A-Za-z0-9_.-]{1,64}`) drops values containing spaces, `+`, `%`-encoding, or more than 64 characters. Tracked in [WISHENKA-473](https://pypost.atlassian.net/browse/WISHENKA-473).
+- **No El Corte Inglés anti-bot signatures; junk title possible**: no El Corte Inglés-specific tokens were added to `CHALLENGE_SIGNATURES` ([WISHENKA-444](https://pypost.atlassian.net/browse/WISHENKA-444), [WISHENKA-445](https://pypost.atlassian.net/browse/WISHENKA-445), [WISHENKA-455](https://pypost.atlassian.net/browse/WISHENKA-455), [WISHENKA-456](https://pypost.atlassian.net/browse/WISHENKA-456)). HTTP `403`/`429`/`503` and existing generic signatures trigger `anti_bot_challenge`, but an HTTP `200 OK` protection page without known generic tokens is parsed as a normal page.
+- **Shared marketplace debt**: off-list redirect target body download ([WISHENKA-457](https://pypost.atlassian.net/browse/WISHENKA-457)), opt-in strict pricing ([WISHENKA-458](https://pypost.atlassian.net/browse/WISHENKA-458)), degraded DTO `DEFAULT_CURRENCY` (`RUB`) defaults ([WISHENKA-459](https://pypost.atlassian.net/browse/WISHENKA-459)), input-validation alignment ([WISHENKA-462](https://pypost.atlassian.net/browse/WISHENKA-462)), and inline path-safety validation vs. a shared `BaseMarketplaceRule` helper ([WISHENKA-465](https://pypost.atlassian.net/browse/WISHENKA-465)).
+- **Tests**: `tests/test_elcorteingles_support.py` (`pytest.mark.timeout(15)`, offline `_offline_dns`) covers hosts, retail/marketplace/supermarket paths, variant allowlist & canonicalization, Spanish EUR pricing & strict pricing drops, `store_name="El Corte Inglés"`, service wiring, redirects, anti-bot degradation, cassettes, and compatibility guards.
+
 ### 6. Unresolved Product Pricing (`price` is `None`)
 - **Symptom**: Product title and store name are extracted, but `price` is returned as `None`.
 - **Cause**: The remote HTML document loads prices dynamically via client-side JavaScript or hides them in shadow DOM components without standard Schema.org JSON-LD, OpenGraph, or Microdata markup.
@@ -2455,6 +2512,7 @@ In accordance with security requirements:
 - **AliExpress**: price and currency are intentionally both empty when the page shows several distinct prices or a price without an explicit currency (events `strict_price_dropped`, `strict_list_price_ignored`; enable `DEBUG` for `wishenka.items.parser`). A bare `$` or `¥` is not treated as a currency.
 - **Temu** (`WISHENKA-412`): the same strict policy as AliExpress (price and currency both empty for several distinct prices or a price without an explicit currency; same events and `DEBUG` hint). Without any markup the price is also empty (no Temu fallback layer).
 - **Miravia** (`WISHENKA-413`): bound-offer strict policy (`require_bound_offer=True`, `strict_number_format=True`, `strict_offer_currencies=True`). Price and currency are both `None` when the URL has a query or fragment, when JSON-LD lacks a single `Product` with bound `Offer`s matching `Offer.url == base_url`, or when the price/currency is ambiguous (`bound_offer_price_dropped` at `DEBUG`, `bound_offer_price_cleared` at `INFO` on redirect mismatch).
+- **El Corte Inglés** (`WISHENKA-414`): strict pricing (`strict_pricing=True`, `require_bound_offer=False`). Spanish EUR formats (`12,34 €`, `1.234,56 €`, `1 234,56 €`, `€ 9,99`, `12,34 EUR`, `EUR 12,34`) are parsed; price and currency are both dropped when currency is missing/unrecognized or offers are ambiguous (`strict_price_dropped`, `strict_list_price_ignored`). Degraded DTOs keep `DEFAULT_CURRENCY` (`RUB`) with `price=None` (tracked in `WISHENKA-459`).
 - **Resolution**: The user can specify the price manually in the wish creation form. For high-volume stores without server-rendered markup, add store-specific JSON extraction to `wishenka.items.marketplaces`.
 
 ### 7. Upstream Timeout Handling
