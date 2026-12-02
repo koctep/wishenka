@@ -252,6 +252,7 @@ async def update_item(
             image_url=payload.image_url,
             price=payload.price,
             currency=payload.currency,
+            currency_provided="currency" in payload.model_fields_set,
             quantity=payload.quantity,
             priority=payload.priority,
             category=payload.category,

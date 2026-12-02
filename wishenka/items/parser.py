@@ -615,6 +615,128 @@ def _amazon_fallback(
     return title, price, image
 
 
+_BOUND_PRICE_RE = re.compile(
+    r"^\s*(?P<prefix>€|[A-Za-z]{3})?\s*(?P<number>\d(?:[\d.,\s]*\d)?)"
+    r"\s*(?P<suffix>€|[A-Za-z]{3})?\s*$"
+)
+
+
+def _bound_price_value(raw: Any, raw_currency: Any) -> tuple[float, str] | None:
+    """Parse an entire bound-offer amount without guessing its value or currency."""
+    declared = explicit_currency(raw_currency) if isinstance(raw_currency, str) else None
+    if raw_currency is not None and declared is None:
+        return None
+    if isinstance(raw, str):
+        match = _BOUND_PRICE_RE.fullmatch(raw)
+        if match is None:
+            return None
+        tokens = [match.group("prefix"), match.group("suffix")]
+        currencies = [explicit_currency(token) for token in tokens if token]
+        if any(currency is None for currency in currencies):
+            return None
+        if len(set(currencies + ([declared] if declared else []))) > 1:
+            return None
+        numeric = _WHITESPACE_RE.sub(" ", match.group("number")).strip()
+        # A single three-digit fractional group can be either decimal or thousands.
+        if re.fullmatch(r"0*[1-9]\d*[.,]\d{3}", numeric):
+            return None
+        # The shared parser would silently delete longer comma fractions.
+        if re.fullmatch(r"\d+,\d{4,}", numeric):
+            return None
+        valid = re.fullmatch(r"\d+(?:[.,]\d+)?", numeric) or re.fullmatch(
+            r"\d{1,3}(?:([., ])\d{3})(?:\1\d{3})*(?:[.,]\d{1,2})?", numeric
+        )
+        if not valid:
+            return None
+        currency = declared or (currencies[0] if currencies else None)
+    else:
+        currency = declared
+    number = parse_decimal_price(raw)
+    if number is None or currency is None:
+        return None
+    return number, currency
+
+
+def _bound_offer_price(soup: BeautifulSoup, url: str) -> tuple[Any, str | None]:
+    """Accept only complete, bounded JSON-LD with an explicit matching offer URL."""
+    url_domain = extract_domain(url)
+    parts = urlsplit(url)
+    if parts.query or parts.fragment:
+        _log_strict_price_event("bound_offer_price_dropped", url_domain, "query_or_fragment")
+        return None, None
+    budget = 200
+    products: list[dict[str, Any]] = []
+    found_offers: list[dict[str, Any]] = []
+    try:
+        for script in soup.select('script[type="application/ld+json"]'):
+            data = json.loads(script.string or script.get_text())
+            stack = [(data, 0)]
+            while stack:
+                node, depth = stack.pop()
+                budget -= 1
+                if budget < 0 or depth > 16:
+                    _log_strict_price_event(
+                        "bound_offer_price_dropped", url_domain, "jsonld_budget_or_depth"
+                    )
+                    return None, None
+                if isinstance(node, dict):
+                    if node.get("@type") == "Product":
+                        products.append(node)
+                    if node.get("@type") == "Offer":
+                        found_offers.append(node)
+                    stack.extend((v, depth + 1) for v in node.values())
+                elif isinstance(node, list):
+                    if len(node) > 200:
+                        _log_strict_price_event(
+                            "bound_offer_price_dropped", url_domain, "jsonld_budget_or_depth"
+                        )
+                        return None, None
+                    stack.extend((v, depth + 1) for v in node)
+    except (ValueError, TypeError, RecursionError):
+        _log_strict_price_event("bound_offer_price_dropped", url_domain, "jsonld_parse_error")
+        return None, None
+    if len(products) != 1:
+        _log_strict_price_event("bound_offer_price_dropped", url_domain, "product_or_offer_unbound")
+        return None, None
+    offers = products[0].get("offers")
+    offers = offers if isinstance(offers, list) else [offers]
+    if any(not any(node is offer for offer in offers) for node in found_offers):
+        _log_strict_price_event("bound_offer_price_dropped", url_domain, "product_or_offer_unbound")
+        return None, None
+    result: tuple[float, str] | None = None
+    for offer in offers:
+        if not isinstance(offer, dict) or offer.get("@type") != "Offer" or offer.get("url") != url:
+            _log_strict_price_event(
+                "bound_offer_price_dropped", url_domain, "offer_url_or_value_invalid"
+            )
+            return None, None
+        candidates = [(offer, None)]
+        while candidates:
+            node, inherited_currency = candidates.pop()
+            if _is_list_price_spec(node):
+                continue
+            currency = node.get("priceCurrency", inherited_currency)
+            for field in _PRICE_FIELDS:
+                if field in node:
+                    value = _bound_price_value(node[field], currency)
+                    if value is None or (result is not None and value != result):
+                        _log_strict_price_event(
+                            "bound_offer_price_dropped", url_domain, "offer_url_or_value_invalid"
+                        )
+                        return None, None
+                    result = value
+            specifications = node.get("priceSpecification")
+            if specifications is not None:
+                entries = specifications if isinstance(specifications, list) else [specifications]
+                if any(not isinstance(entry, dict) for entry in entries):
+                    _log_strict_price_event(
+                        "bound_offer_price_dropped", url_domain, "offer_url_or_value_invalid"
+                    )
+                    return None, None
+                candidates.extend((entry, currency) for entry in entries)
+    return result or (None, None)
+
+
 class HtmlMetadataExtractor:
     """Cascading HTML metadata extractor for e-commerce products."""
 
@@ -635,7 +757,9 @@ class HtmlMetadataExtractor:
         )
 
         soup = BeautifulSoup(html, "html.parser")
-        strict = bool(getattr(_lookup_rule(base_url), "strict_pricing", False))
+        rule = _lookup_rule(base_url)
+        strict = bool(getattr(rule, "strict_pricing", False))
+        bound_offer = bool(getattr(rule, "require_bound_offer", False))
         price_blocked = False
 
         title: str | None = None
@@ -838,6 +962,8 @@ class HtmlMetadataExtractor:
         # Cleaning & Normalization
         clean_name = clean_title(title) if title else None
         cleaned_desc = description.strip() if description else None
+        if bound_offer:
+            price_raw, currency_raw = _bound_offer_price(soup, base_url)
         decimal_price = parse_decimal_price(price_raw)
         parsed_price = (
             int(decimal_price)

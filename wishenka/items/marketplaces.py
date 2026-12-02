@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 from urllib.parse import (
     parse_qsl,
+    unquote_plus,
     unquote_to_bytes,
     urlencode,
     urlparse,
@@ -113,6 +114,16 @@ class BaseMarketplaceRule:
     strict_pricing: bool = False
     # When True the service requires source and final links to identify the same product.
     requires_product_url: bool = False
+    # When True ambiguous thousand/decimal formats are dropped instead of parsed.
+    strict_number_format: bool = False
+    # When True all offers in structured data must agree on a single currency.
+    strict_offer_currencies: bool = False
+    # When True extracted offer pricing must be bound to the requested product.
+    require_bound_offer: bool = False
+
+    def accepts_url(self, url: str) -> bool:
+        """Allow rules to reject an otherwise matching URL authority."""
+        return True
 
     def matches_host(self, host: str) -> bool:
         """Check the raw host (with ``www.``) of the link; by default every host is accepted."""
@@ -511,11 +522,113 @@ class TemuRule(BaseMarketplaceRule):
         return result
 
 
+_MIRAVIA_HOSTS = frozenset({"miravia.es", "www.miravia.es"})
+_MIRAVIA_ITEM = re.compile(r"(?:[A-Za-z0-9_.~%-]*-)?i([0-9]{6,20})(?:-s([0-9]{1,20}))?\.html")
+_MIRAVIA_QUERY = re.compile(r"[A-Za-z0-9_.~%+:,=@/-]{1,512}")
+_MIRAVIA_BAD_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})|%(?:[01][0-9A-Fa-f]|7[Ff])")
+
+
+class MiraviaRule(BaseMarketplaceRule):
+    """Conservative product recognition and tracking cleanup for Miravia Spain."""
+
+    domains: tuple[str, ...] = ("miravia.es",)
+    store_name: str = "Miravia"
+    store_name_overrides_page = True
+    strict_pricing = True
+    strict_number_format = True
+    strict_offer_currencies = True
+    require_bound_offer = True
+    requires_product_url = True
+
+    def matches(self, domain: str) -> bool:
+        return domain.lower().strip().removeprefix("www.") == "miravia.es"
+
+    def matches_host(self, host: str) -> bool:
+        return host.lower().strip() in _MIRAVIA_HOSTS
+
+    def accepts_url(self, url: str) -> bool:
+        if "://" not in url:
+            return url.lower() in _MIRAVIA_HOSTS
+        try:
+            parts = urlsplit(url)
+            return parts.netloc.lower() in _MIRAVIA_HOSTS
+        except ValueError:
+            return False
+
+    def _identify(self, url: str) -> tuple[str, list[str], list[str]] | None:
+        raw = url or ""
+        if len(raw) > 4096 or not re.fullmatch(r"[\x21-\x7e]+", raw):
+            return None
+        try:
+            parts = urlsplit(raw)
+        except ValueError:
+            return None
+        if parts.scheme not in {"http", "https"} or parts.netloc.lower() not in _MIRAVIA_HOSTS:
+            return None
+        segments = parts.path.removeprefix("/").split("/")
+        if not parts.path.startswith("/") or not 1 <= len(segments) <= 3:
+            return None
+        if any(
+            not s
+            or not _temu_slug_is_safe(s)
+            or b".." in unquote_to_bytes(s)
+            or unquote_to_bytes(s) == b"."
+            for s in segments
+        ):
+            return None
+        match = _MIRAVIA_ITEM.fullmatch(segments[-1])
+        if match is None:
+            return None
+        kept: list[str] = []
+        removed: list[str] = []
+        for segment in parts.query.split("&"):
+            if not segment:
+                continue
+            key = segment.partition("=")[0]
+            decoded = unquote_plus(key).lower()
+            if decoded.startswith("utm_") or decoded in {"gclid", "fbclid"}:
+                removed.append(key)
+            elif not _MIRAVIA_QUERY.fullmatch(segment) or _MIRAVIA_BAD_ESCAPE.search(segment):
+                return None
+            else:
+                kept.append(segment)
+        if sum(map(len, kept)) > 2048:
+            return None
+        identity = repr((match.group(1), match.group(2), tuple(kept), parts.fragment))
+        return identity, kept, removed
+
+    def product_identity(self, url: str) -> str | None:
+        found = self._identify(url)
+        return found[0] if found else None
+
+    def clean_url(self, url: str) -> str:
+        found = self._identify(url)
+        if found is None:
+            return url
+        _, kept, removed = found
+        parts = urlsplit(url)
+        if removed:
+            logger.info(
+                "Cleaned %d parameter(s) from Miravia URL",
+                len(removed),
+                extra={
+                    "event": "marketplace_url_cleaned",
+                    "url_domain": "miravia",
+                    "removed_params_count": len(removed),
+                    "removed_keys": removed,
+                },
+            )
+        return urlunsplit(
+            (parts.scheme, parts.netloc.lower(), parts.path, "&".join(kept), parts.fragment)
+        )
+
+
 # Always-on rules, consulted before snapshot rules so an external rules file cannot drop them.
 _BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
     AmazonEsRule(),
     AliExpressRule(),
     TemuRule(),
+    MiraviaRule(),
 )
 
 _DEFAULT_RULES: tuple[MarketplaceRule, ...] = (
@@ -610,6 +723,7 @@ class MarketplaceRegistry:
                 isinstance(rule, (BaseMarketplaceRule, MarketplaceRule))
                 and rule.matches(domain)
                 and _host_accepted(rule, raw_host)
+                and getattr(rule, "accepts_url", lambda _: True)(url_or_domain)
             ):
                 logger.debug(
                     "Marketplace rule '%s' matched for domain %s",
@@ -650,6 +764,7 @@ __all__ = [
     "MarketplaceRegistry",
     "MarketplaceRule",
     "MegamarketRule",
+    "MiraviaRule",
     "OzonRule",
     "TemuRule",
     "WildberriesRule",

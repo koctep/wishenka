@@ -947,7 +947,7 @@ class WishlistService:
         description: str | None = None,
         link: str | None = None,
         price: int | float | None = None,
-        currency: str = DEFAULT_CURRENCY,
+        currency: str | None = DEFAULT_CURRENCY,
         quantity: int = 1,
         recipient_user_id: int | None = None,
         recipient_name: str | None = None,
@@ -970,6 +970,7 @@ class WishlistService:
         image_url: str | None = None,
         price: int | float | None = None,
         currency: str | None = None,
+        currency_provided: bool = False,
         quantity: int | None = None,
         priority: ItemPriority | None = None,
         category: str | None = None,
@@ -1064,6 +1065,11 @@ class WishlistService:
                         f"Recipient user {recipient_user_id} is not a member of wishlist {wl.id}"
                     )
 
+            effective_currency = currency if currency_provided else (currency or item.currency)
+            effective_price = price if price is not None else item.price
+            if effective_price is not None and not effective_currency:
+                raise ValueError("Currency is required when price is supplied")
+
             quantity_delta = 0
             updated_fields: list[str] = []
             if quantity is not None:
@@ -1108,7 +1114,7 @@ class WishlistService:
             if price is not None:
                 item.price = price
                 updated_fields.append("price")
-            if currency is not None:
+            if currency is not None or currency_provided:
                 item.currency = currency
                 updated_fields.append("currency")
             if priority is not None:

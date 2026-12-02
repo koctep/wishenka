@@ -19,6 +19,7 @@ from wishenka.currency import DEFAULT_CURRENCY
 from wishenka.i18n import DEFAULT_LOCALE, SupportedLocale, t
 from wishenka.i18n.dependencies import LocaleDep
 from wishenka.items.classifier import UniversalInputClassifier
+from wishenka.items.marketplaces import MarketplaceRegistry
 from wishenka.items.models import InputType, ItemPriority
 from wishenka.items.parser import extract_domain
 from wishenka.items.service import ItemPreviewService
@@ -278,7 +279,7 @@ class _ParsedItemModalForm:
     clean_image: str | None
     clean_cat: str | None
     clean_recip_name: str | None
-    clean_currency: str
+    clean_currency: str | None
     parsed_price: int | float | None
     parsed_recipient_uid: int | None
     parsed_priority: ItemPriority
@@ -308,7 +309,10 @@ def _parse_item_modal_form(
     clean_image = image_url.strip() if image_url is not None else None
     clean_cat = category.strip() if category is not None else None
     clean_recip_name = recipient_name.strip() if recipient_name is not None else None
-    clean_currency = (currency or DEFAULT_CURRENCY).strip() or DEFAULT_CURRENCY
+    rule = MarketplaceRegistry.get_rule(clean_link or "")
+    clean_currency = currency.strip() or (
+        None if getattr(rule, "require_bound_offer", False) else DEFAULT_CURRENCY
+    )
 
     submitted_form: dict[str, Any] = {
         "id": item_id,
@@ -336,6 +340,8 @@ def _parse_item_modal_form(
             parsed_price = _parse_optional_price(price, locale)
             parsed_recipient_uid = _parse_optional_int(recipient_user_id, locale)
             parsed_priority = _parse_priority(priority, locale)
+            if parsed_price is not None and clean_currency is None:
+                raise ValueError("Currency is required when price is supplied")
         except ValueError as exc:
             validation_error = str(exc)
 
@@ -566,6 +572,10 @@ async def quick_add_item(
     recipient_name: Annotated[str | None, Form()] = None,
 ) -> Response:
     """Create a wish item from Quick Add Bar or modal and return card with OOB resets."""
+    submitted_currency = (await request.form()).get("currency")
+    if submitted_currency in (None, ""):
+        rule = MarketplaceRegistry.get_rule(link or raw_input)
+        currency = "" if getattr(rule, "require_bound_offer", False) else DEFAULT_CURRENCY
     effective_title = title.strip() if title and title.strip() else ""
     # A truncated link holds credentials: its raw input must never become the title.
     if not effective_title and not UniversalInputClassifier.classify(raw_input).url_truncated:
@@ -589,6 +599,8 @@ async def quick_add_item(
         parsed_price = _parse_optional_price(price, locale)
         parsed_recipient_uid = _parse_optional_int(recipient_user_id, locale)
         parsed_priority = _parse_priority(priority, locale)
+        if parsed_price is not None and not currency.strip():
+            raise ValueError("Currency is required when price is supplied")
     except ValueError as exc:
         logger.warning(
             "Quick add validation failed (parse_error) in wishlist %s",
@@ -623,7 +635,7 @@ async def quick_add_item(
             image_url=clean_image,
             store_name=store_name.strip() if store_name and store_name.strip() else None,
             price=parsed_price,
-            currency=(currency or DEFAULT_CURRENCY).strip() or DEFAULT_CURRENCY,
+            currency=currency.strip() or None,
             quantity=quantity,
             priority=parsed_priority,
             category=clean_cat,
@@ -804,6 +816,8 @@ async def submit_new_item(
     recipient_name: Annotated[str | None, Form()] = None,
 ) -> Response:
     """Create a wish item from the detailed Create Item modal, preserving state on 400 errors."""
+    if (await request.form()).get("currency") in (None, ""):
+        currency = ""
     parsed = _parse_item_modal_form(
         item_id=None,
         locale=locale,
@@ -969,7 +983,7 @@ async def get_edit_item_modal(
             "description": item.description or "",
             "link": item.link or "",
             "price": item.price,
-            "currency": item.currency or DEFAULT_CURRENCY,
+            "currency": item.currency or "",
             "quantity": item.quantity,
             "priority": item.priority.value,
             "category": item.category or "",
@@ -1046,6 +1060,8 @@ async def submit_edit_item(
     recipient_name: Annotated[str | None, Form()] = None,
 ) -> Response:
     """Save item edits or re-render modal with 409 Conflict if Reduction Lock is violated."""
+    if (await request.form()).get("currency") in (None, ""):
+        currency = ""
     parsed = _parse_item_modal_form(
         item_id=item_id,
         locale=locale,
@@ -1115,6 +1131,7 @@ async def submit_edit_item(
             image_url=parsed.clean_image,
             price=parsed.parsed_price,
             currency=parsed.clean_currency,
+            currency_provided=True,
             quantity=quantity,
             priority=parsed.parsed_priority,
             category=parsed.clean_cat,

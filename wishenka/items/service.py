@@ -3,10 +3,13 @@
 import asyncio
 import logging
 import time
+from dataclasses import replace
+from urllib.parse import urlsplit
 
 import httpx
 
 from wishenka.config import Settings
+from wishenka.currency import DEFAULT_CURRENCY
 from wishenka.items.classifier import UniversalInputClassifier
 from wishenka.items.exceptions import (
     CassetteError,
@@ -146,6 +149,10 @@ class ItemPreviewService:
             )
 
         raw_link = classification.normalized_url or raw_input
+        raw_rule = MarketplaceRegistry.get_rule(raw_link)
+        missing_currency = (
+            None if getattr(raw_rule, "require_bound_offer", False) else DEFAULT_CURRENCY
+        )
         if classification.url_truncated or sanitize_link(raw_link) is None:
             # Fail closed before cleaning, cache and fetch: never quote the link.
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
@@ -163,6 +170,7 @@ class ItemPreviewService:
                 url=None,
                 store_name=None,
                 title=classification.residual_text,
+                currency=missing_currency,
                 is_fallback=True,
                 fallback_reason="invalid_url",
             )
@@ -173,6 +181,8 @@ class ItemPreviewService:
         safe_target_url = sanitize_link(target_url)
         url_domain = extract_domain(safe_target_url)
         store_name = derive_store_name(safe_target_url or "") or None
+        if raw_rule is None and "@" in urlsplit(target_url).netloc:
+            store_name = url_domain
 
         rule = MarketplaceRegistry.get_rule(target_url)
         product_rule = (
@@ -195,6 +205,7 @@ class ItemPreviewService:
                 url=safe_target_url,
                 store_name=store_name,
                 title=classification.residual_text,
+                currency=missing_currency,
                 is_fallback=True,
                 fallback_reason="not_a_product_link",
             )
@@ -280,6 +291,7 @@ class ItemPreviewService:
                 url=safe_target_url,
                 store_name=store_name,
                 title=classification.residual_text,
+                currency=missing_currency,
                 is_fallback=True,
                 fallback_reason="ssrf_blocked",
             )
@@ -307,6 +319,7 @@ class ItemPreviewService:
                 url=safe_target_url,
                 store_name=store_name,
                 title=classification.residual_text,
+                currency=missing_currency,
                 is_fallback=True,
                 fallback_reason="ssrf_blocked",
             )
@@ -335,6 +348,7 @@ class ItemPreviewService:
                 url=safe_target_url,
                 store_name=store_name,
                 title=classification.residual_text,
+                currency=missing_currency,
                 is_fallback=True,
                 fallback_reason="response_too_large",
             )
@@ -357,6 +371,7 @@ class ItemPreviewService:
                 url=safe_target_url,
                 store_name=store_name,
                 title=classification.residual_text,
+                currency=missing_currency,
                 is_fallback=True,
                 fallback_reason="timeout",
             )
@@ -405,6 +420,7 @@ class ItemPreviewService:
                     url=safe_target_url,
                     store_name=effective_store,
                     title=classification.residual_text,
+                    currency=missing_currency,
                     is_fallback=True,
                     fallback_reason=reason,
                 )
@@ -429,6 +445,7 @@ class ItemPreviewService:
                     url=safe_target_url,
                     store_name=effective_store,
                     title=classification.residual_text,
+                    currency=missing_currency,
                     is_fallback=True,
                     fallback_reason="http_error",
                 )
@@ -453,6 +470,7 @@ class ItemPreviewService:
                 url=safe_target_url,
                 store_name=store_name,
                 title=classification.residual_text,
+                currency=missing_currency,
                 is_fallback=True,
                 fallback_reason="http_error",
             )
@@ -478,6 +496,7 @@ class ItemPreviewService:
                 url=safe_target_url,
                 store_name=store_name,
                 title=classification.residual_text,
+                currency=missing_currency,
                 is_fallback=True,
                 fallback_reason="redirected_off_product",
             )
@@ -513,6 +532,7 @@ class ItemPreviewService:
                 url=safe_target_url,
                 store_name=effective_store,
                 title=classification.residual_text,
+                currency=missing_currency,
                 is_fallback=True,
                 fallback_reason="anti_bot_challenge",
             )
@@ -526,6 +546,17 @@ class ItemPreviewService:
                 )
                 if self.cache is not None and cacheable:
                     self.cache.put(cache_key, extracted, fetch_provenance.get())
+            if getattr(rule, "require_bound_offer", False) and target_url != response_url:
+                logger.info(
+                    "Cleared unbound offer pricing for domain %s after redirect",
+                    response_domain,
+                    extra={
+                        "event": "bound_offer_price_cleared",
+                        "url_domain": response_domain,
+                        "reason": "response_url_mismatch",
+                    },
+                )
+                extracted = replace(extracted, price=None, currency=None)
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             logger.info(
                 "Link preview successfully generated for domain %s in %sms",
@@ -573,6 +604,7 @@ class ItemPreviewService:
                 url=safe_target_url,
                 store_name=effective_store,
                 title=classification.residual_text,
+                currency=missing_currency,
                 is_fallback=True,
                 fallback_reason="http_error",
             )

@@ -765,7 +765,7 @@ class RepoWishlistOps:
         description: str | None = None,
         link: str | None = None,
         price: int | float | None = None,
-        currency: str = DEFAULT_CURRENCY,
+        currency: str | None = DEFAULT_CURRENCY,
         quantity: int = 1,
         recipient_user_id: int | None = None,
         recipient_name: str | None = None,

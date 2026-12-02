@@ -493,3 +493,15 @@ Tracked as Debt issues; details in `ai-tasks/WISHENKA-111/60-tech-debt.md`.
   in `WishlistStore.__init__`.
 - [WISHENKA-134](https://pypost.atlassian.net/browse/WISHENKA-134) - existing tests call
   `store.engine.dispose()` instead of `store.dispose()`.
+
+### Nullable wish item currency
+
+`allow_missing_currency` rebuilds `wl_items` to permit an unknown currency while retaining the
+legacy `RUB` default for omitted values. Online migrations use a dedicated connection with foreign
+keys disabled before a single immediate transaction; the revision checks foreign keys before and
+before committing after the rebuild. The application connections still enforce foreign keys. A
+failure rolls back the schema, rows, and version stamp together. The revision is one-way: restore
+a pre-upgrade backup if rollback is required, accounting for writes made since that backup.
+
+Offline SQL includes the foreign-key instructions and check. Before committing an offline upgrade,
+operators must inspect `PRAGMA foreign_key_check` and roll back if it reports any rows.

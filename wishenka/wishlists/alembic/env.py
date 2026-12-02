@@ -27,8 +27,11 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
     with connectable.connect() as connection:
-        context.configure(connection=connection)
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        connection.commit()
+        context.configure(connection=connection, transactional_ddl=True)
         with context.begin_transaction():
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
             context.run_migrations()
 
 

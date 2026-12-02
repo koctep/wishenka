@@ -31,7 +31,7 @@ class WishItemRecipientViewDTO(BaseModel):
     link: str | None = None
     image_url: str | None = None
     price: int | float | None = None
-    currency: str = DEFAULT_CURRENCY
+    currency: str | None = DEFAULT_CURRENCY
     store_name: str | None = None
     store_icon_url: str | None = None
     quantity: int = 1
@@ -68,7 +68,7 @@ class WishItemGifterViewDTO(BaseModel):
     link: str | None = None
     image_url: str | None = None
     price: int | float | None = None
-    currency: str = DEFAULT_CURRENCY
+    currency: str | None = DEFAULT_CURRENCY
     store_name: str | None = None
     store_icon_url: str | None = None
     quantity: int = 1
@@ -121,7 +121,7 @@ class MyReservationItemDTO(BaseModel):
     item_link: str | None = None
     item_image_url: str | None = None
     item_price: int | float | None = None
-    currency: str = DEFAULT_CURRENCY
+    currency: str | None = DEFAULT_CURRENCY
     reserved_quantity: int
     status: ReservationStatus
     event_title: str | None = None
@@ -156,7 +156,7 @@ class GiftedItemDTO(BaseModel):
     link: str | None = None
     image_url: str | None = None
     price: int | float | None = None
-    currency: str = DEFAULT_CURRENCY
+    currency: str | None = DEFAULT_CURRENCY
     store_name: str | None = None
     store_icon_url: str | None = None
     recipient_user_id: int | None = None

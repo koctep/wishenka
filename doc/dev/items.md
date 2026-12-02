@@ -100,6 +100,13 @@ The `wishenka.items` package and its integration with `wishenka.wishlists` imple
      strict price and currency extraction (see sections 2, 5 and 6). Its link shapes are not
      verified against the live site (see *Known limitations of Temu support*). Other Temu
      hosts are not supported and keep their previous behavior.
+   - Supported international store: **Miravia** (`WISHENKA-413`), an always-on built-in rule for
+     exactly two hosts (`miravia.es`, `www.miravia.es`) without ports or credentials that strips
+     only `utm_*`, `gclid`, and `fbclid` tracking parameters, preserves unknown query parameters,
+     locale/path segments, scheme, host, and fragment, recognizes `-i<id>[-s<sku>].html` product
+     links, and applies bound-offer strict price and currency extraction with nullable `currency`
+     support (see sections 2, 5, and 6). Other Miravia hosts and subdomains are not supported and
+     keep their previous behavior.
    - Resolves canonical store names and platform aliases (e.g. `wb.ru` $\rightarrow$ `Wildberries`, `m.avito.ru` $\rightarrow$ `Авито`).
 3. **Server-Side Request Forgery (SSRF) Defense**:
    - Multi-layered defense-in-depth driven by an immutable [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L49-L77) resolved from [`Settings`](file:///home/src/wishenka/config.py#L68-L205) (`WISHENKA_SSRF_*` environment variables / `.env`), preventing outbound calls to internal infrastructure, local loops, cloud metadata services, and unroutable addresses:
@@ -201,6 +208,19 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
       together instead of guessing (see *AliExpress strict pricing* in section 5).
     - `requires_product_url: bool = False`: when `True`, `ItemPreviewService` requires the source
       link and the final (post-redirect) link to identify the same product (see section 6).
+    - `strict_number_format: bool = False`: when `True`, ambiguous thousand/decimal formats (such
+      as a single `.` or `,` followed by 3 digits with a non-zero integer part, or 4+ comma decimal
+      digits) are dropped instead of parsed (`WISHENKA-413`).
+    - `strict_offer_currencies: bool = False`: when `True`, all offers in structured data must
+      agree on a single currency (`WISHENKA-413`).
+    - `require_bound_offer: bool = False`: when `True`, extracted offer pricing must come from a
+      complete, bounded JSON-LD `Product` / `Offer` tree whose `Offer.url` matches the fetched URL
+      (and `ItemPreviewService` clears extracted price/currency if `target_url != response_url`
+      after redirects; `WISHENKA-413`). In `HtmlMetadataExtractor.extract`, `strict_number_format`
+      and `strict_offer_currencies` are currently enforced when `require_bound_offer=True` (see
+      *Known limitations of Miravia support*).
+    - `accepts_url(url: str) -> bool`: allows rules to reject an otherwise matching URL authority
+      (such as hosts with ports or credentials). The default returns `True`.
     - `matches_host(host: str) -> bool`: checks the raw host as written, with `www.` kept.
       The default accepts every host.
     - `product_identity(url: str) -> str | None`: returns a product identifier for the link. The
@@ -326,6 +346,40 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
       `url_domain="temu"` (a constant label, not the host), the removed count and the removed key
       names only. The kept `goods_id` is not listed as removed.
     - **Idempotence**: cleaning an already canonical link returns it unchanged.
+  - **Miravia (`MiraviaRule`, `WISHENKA-413`)**: `("miravia.es",)`, store name `"Miravia"`,
+    `store_name_overrides_page = True`, `strict_pricing = True`, `strict_number_format = True`,
+    `strict_offer_currencies = True`, `require_bound_offer = True`, `requires_product_url = True`.
+    Like the other built-in rules, it is not part of `_DEFAULT_RULES` (see *Always-on built-in
+    rules* below).
+    - **Hosts (exactly two)**: `miravia.es` and `www.miravia.es` (case-insensitive), with no port
+      and no credentials (`accepts_url` and `matches_host` both check `_MIRAVIA_HOSTS`). Any other
+      subdomain (such as `m.miravia.es`), trailing-dot host, other TLD, or URL with a port or
+      credentials is out of scope and keeps generic behavior.
+    - **Accepted inputs & path/variant handling**:
+      - Raw URL length must be `<= 4096` and contain only printable ASCII (`[\x21-\x7e]+`); scheme
+        must be `http` or `https`.
+      - Path must have 1 to 3 segments (for example `/<slug>-i<id>[-s<sku>].html`,
+        `/<locale>/<slug>-i<id>[-s<sku>].html`, or `/<locale>/p/<slug>-i<id>[-s<sku>].html`), where
+        every segment is non-empty, passes `_temu_slug_is_safe`, and has no `..` or `.` after
+        percent-decoding.
+      - Final segment must match `(?:[A-Za-z0-9_.~%-]*-)?i([0-9]{6,20})(?:-s([0-9]{1,20}))?\.html`
+        (product id of 6 to 20 ASCII digits, optional `-s<sku>` variant id of 1 to 20 ASCII
+        digits).
+    - **URL normalization & denylist rules**:
+      - Minimal denylist: strips only `utm_*` (prefix match on `unquote_plus(key).lower()`),
+        `gclid`, and `fbclid`.
+      - Retained query segments must match `[A-Za-z0-9_.~%+:,=@/-]{1,512}` without malformed or
+        control percent-escapes (`_MIRAVIA_BAD_ESCAPE`) and total retained query length `<= 2048`;
+        otherwise `product_identity` returns `None` and `clean_url` returns the URL unchanged.
+      - Preserves scheme (`http` / `https`), lowercased host (`miravia.es` or `www.miravia.es`),
+        original path/locale/slug, retained query parameters in order, and fragment.
+    - **Product identity**: `product_identity` returns
+      `repr((product_id, sku_id, tuple(kept_query), fragment))` and `None` for any non-matching
+      or invalid URL. Variant `-s<sku>`, retained query parameters, and fragment are therefore part
+      of product identity.
+    - **Logging**: when denylisted parameters are removed, `marketplace_url_cleaned` is logged with
+      `url_domain="miravia"`, `removed_params_count`, and `removed_keys`.
+    - **Idempotence**: cleaning an already cleaned link returns it unchanged.
 - **External Rules Schema & Hot-Reload Manager ([`wishenka/items/rules_config.py`](file:///home/src/wishenka/items/rules_config.py))**:
   - **Pydantic v2 Schemas** (`ConfigDict(frozen=True, extra="forbid")`):
     - [`MarketplaceRulesFileConfig`](file:///home/src/wishenka/items/rules_config.py#L168-L177): `version: Literal[1] = 1`, `tracking: TrackingConfig`, `marketplaces: tuple[MarketplaceRuleConfig, ...]` (defaults to `DEFAULT_MARKETPLACE_CONFIGS`).
@@ -339,14 +393,14 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - `configure(path)` loads initial rules (or resets to defaults when `path` is `None`/blank). `reload_if_changed()` compares `(st_mtime_ns, st_size, st_ino)` via `os.stat` (skipping unchanged files and repeated failed stat signatures), and `reload()` forces a reload.
     - Fault tolerance: on `OSError`, `yaml.YAMLError`, `json.JSONDecodeError`, `ValueError`, or `ValidationError`, preserves the last valid `MarketplaceRulesSnapshot` (or built-in defaults on initial load failure) and logs `marketplace_rules_load_failed` / `marketplace_rules_reload_failed`.
 - **Always-on built-in rules (`_BUILTIN_RULES`)**:
-  - `_BUILTIN_RULES = (AmazonEsRule(), AliExpressRule(), TemuRule())` is consulted by
+  - `_BUILTIN_RULES = (AmazonEsRule(), AliExpressRule(), TemuRule(), MiraviaRule())` is consulted by
     `MarketplaceRegistry.get_rule` before the snapshot rules. It is independent of the active
     `MarketplaceRulesSnapshot`, so `MarketplaceRegistry.configure(path)` with an external rules
-    file, a reload or a failed reload cannot remove Amazon.es, AliExpress or Temu support. The rules are
-    not configurable through the external file (hosts, parameter allowlists, path patterns and
-    store names are constants in the code).
+    file, a reload or a failed reload cannot remove Amazon.es, AliExpress, Temu or Miravia
+    support. The rules are not configurable through the external file (hosts, parameter allowlists/denylists,
+    path patterns and store names are constants in the code).
   - Because the built-in rules are consulted first, an external file entry that lists
-    `amazon.es`, `aliexpress.com` or `temu.com` never takes precedence over them.
+    `amazon.es`, `aliexpress.com`, `temu.com` or `miravia.es` never takes precedence over them.
 - **Registry [`MarketplaceRegistry`](file:///home/src/wishenka/items/marketplaces.py#L205-L281)**:
   - Facade over `_default_manager` providing `get_manager()`, `configure(path)`, `reload()`, `reload_if_changed()`, `reset_to_defaults()`, `register(rule)` (appends in-process extra rules preserved across snapshot reloads), `get_rule(url_or_domain)`, `clean_url(url)`, and `derive_store_name(url_or_domain)`.
   - Logs `marketplace_rule_matched` (at `DEBUG`) upon successful rule dispatch.
@@ -674,6 +728,41 @@ emptied together, the same two `DEBUG` events). Temu has no selectors or fallbac
 only JSON-LD, OpenGraph, Microdata and `<title>` are used. There is no Temu-specific parsing code.
 The raw `<title>` is still used as a title (see *Known limitations of Temu support*).
 
+#### Miravia bound-offer strict pricing & nullable currency (`WISHENKA-413`)
+
+`MiraviaRule` sets `strict_pricing = True`, `strict_number_format = True`,
+`strict_offer_currencies = True`, and `require_bound_offer = True`. When `require_bound_offer` is
+`True`, `HtmlMetadataExtractor.extract` replaces generic JSON-LD/OpenGraph/Microdata price
+extraction with `_bound_offer_price(soup, base_url)`:
+
+- **No query or fragment**: if `base_url` contains any query string or fragment, `_bound_offer_price`
+  immediately drops price and currency (`None, None`) and logs `bound_offer_price_dropped` with
+  `reason="query_or_fragment"`.
+- **Bounded JSON-LD `Product` / `Offer` binding**: traverses `<script type="application/ld+json">`
+  with a budget of `200` nodes, `depth <= 16`, and list length `<= 200` (`jsonld_budget_or_depth` /
+  `jsonld_parse_error` on failure). Requires exactly one `Product` node, no unbound `Offer` nodes
+  outside `Product.offers`, and every offer to be `@type == "Offer"` with `offer.get("url") == base_url`
+  (`product_or_offer_unbound` / `offer_url_or_value_invalid`). `AggregateOffer` is not accepted.
+- **Strict number format & single currency (`_bound_price_value`)**: ignores list/strikethrough/SRP/MSRP
+  `priceSpecification` entries, requires an explicit currency (`explicit_currency`), rejects
+  ambiguous 3-decimal-digit strings (`0*[1-9]\d*[.,]\d{3}`) and 4+ comma decimal digits
+  (`\d+,\d{4,}`), and requires all offers and price fields to agree on a single `(number, currency)`
+  pair.
+- **Nullable `currency` & explicit empty currency handling**:
+  - `ItemPreviewDTO.currency` is `str | None = DEFAULT_CURRENCY`. For `MiraviaRule`,
+    `ItemPreviewService.fetch_preview` sets `missing_currency = None` (instead of `DEFAULT_CURRENCY`)
+    on `invalid_url`, `not_a_product_link`, `redirected_off_product`, `anti_bot_challenge`, and
+    fetch/HTTP/timeout fallbacks when no currency is known.
+  - `CreateItemDTO.currency` uses `default_factory=_create_currency_default`, returning `None` when
+    `link` matches `MiraviaRule` and `DEFAULT_CURRENCY` otherwise; `validate_currency_for_price`
+    rejects `price is not None` with empty or `None` `currency`.
+  - Wishlist schemas (`wishenka/wishlists/schemas.py`) and `wl_items.currency` (guarded SQLite
+    migration `allow_missing_currency`, see [`doc/dev/migrations.md`](migrations.md)) accept `None`.
+  - Web UI (`partials/item_preview_card.html`, `partials/item_edit_modal.html`,
+    `wishenka/web/routes/items_ui.py`) and Telegram bot (`wishenka/bot/capture.py`) preserve
+    explicit empty currency (`""` / `None`) for Miravia instead of silently defaulting to
+    `DEFAULT_CURRENCY` (`RUB`).
+
 #### International prices and currency
 
 `HtmlMetadataExtractor.extract(html, base_url)` selects the first valid positive JSON-LD offer
@@ -805,7 +894,7 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
   - For `PLAIN_TEXT`, returns manual entry preview immediately without network activity.
   - For `EXPLICIT_URL`, `IMPLICIT_URL`, and `COMPOSITE_SHARE`, first rejects a link that is `url_truncated` or for which [`sanitize_link`](file:///home/src/wishenka/items/ssrf.py#L123-L129) returns `None` (see *Rejected links* below).
   - Otherwise cleans the link with `MarketplaceRegistry.clean_url` (tracking parameters, plus rule-specific canonicalization such as Amazon.es) and applies `sanitize_link` to the result. Every `ItemPreviewDTO.url`, including success, comes from that sanitized link, as do the initial `url_domain` and `store_name`. The fetch and the cache key keep the original link, so a link with credentials is still blocked (`ssrf_blocked`).
-  - **Product-link guard (`WISHENKA-411`)**: the service looks up the rule for the cleaned link. When it is a `BaseMarketplaceRule` with `requires_product_url` (AliExpress, Temu), the source product id is `product_identity(cleaned link)`; the resulting non-product and redirect checks are described under *Product-link checks*. Other stores are unaffected.
+  - **Product-link guard (`WISHENKA-411`)**: the service looks up the rule for the cleaned link. When it is a `BaseMarketplaceRule` with `requires_product_url` (AliExpress, Temu, Miravia), the source product id is `product_identity(cleaned link)`; the resulting non-product and redirect checks are described under *Product-link checks*. Other stores are unaffected. When `require_bound_offer` is `True` (Miravia) and `target_url != response_url` after redirects, `ItemPreviewService` also clears extracted `price` and `currency` to `None` and logs `bound_offer_price_cleared` (`INFO`, `reason="response_url_mismatch"`).
   - After a response (success, anti-bot, HTTP error or metadata parsing failure), `url_domain` and `store_name` are derived from the host of the final response URL after redirects, falling back to the values from the sanitized link. On success, `extracted.store_name` from the page takes priority.
 - **Rejected links (`fallback_reason="invalid_url"`)**:
   - Returned before `clean_url`, the cache and any network access: `url=None`, `store_name=None`, `is_fallback=True`, and `title=classification.residual_text` (`None` for a truncated link).
@@ -826,6 +915,7 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
     - Russian marketplace anti-bot and CAPTCHA screens (`WISHENKA-97`): `доступ ограничен`, `доступ временно ограничен`, `почти готово`, `проверка браузера`, `подтвердите, что запросы отправляли вы, а не робот`, `smartcaptcha`, `showcaptcha` (Yandex SmartCaptcha), `firewall-container` (Avito IP firewall), `antibot-challenge`, `ozon-captcha`, `fab_chlg` (Ozon / Wildberries / Megamarket).
     - AliExpress anti-bot pages (`WISHENKA-411`): `_____tmd_____` (punish page path and element id), `x5secdata` and `baxia-dialog`. These tokens come from general descriptions of AliExpress protection and were not confirmed against a real response (see *Known limitations of AliExpress support*).
     - Temu (`WISHENKA-412`): **no Temu-specific signatures were added.** Temu protection is detected only by an HTTP `403`/`429`/`503` status or by the generic signatures above. A `200 OK` protection page without any known token is processed as a normal page and, because the raw `<title>` is used, yields a junk title with an empty price (see *Known limitations of Temu support*).
+    - Miravia (`WISHENKA-413`): **no Miravia-specific signatures were added.** Protection is detected only by HTTP `403`/`429`/`503` or the generic signatures above; fallback previews keep `currency=None` and `price=None`.
     - Amazon robot-check pages (`WISHENKA-410`): `validatecaptcha` (the `/errors/validateCaptcha` form), `api-services-support@amazon`, `enter the characters you see below` (English) and `introduce los caracteres` (Spanish). Matching is a case-insensitive substring search over the body.
   - Intercepts challenges (both on `403`/`429`/`503` and `200 OK` HTML challenge pages) and emits `item_preview_anti_bot` and `anti_bot_challenge_detected` logs (including `status_code=200` for `200 OK` challenges), returning an `ItemPreviewDTO` with `is_fallback=True`, `fallback_reason="anti_bot_challenge"`, `store_name`, and `title=classification.residual_text` (preventing challenge page `<title>` text from leaking into wish titles).
 - **Comprehensive Exception Trap**:
@@ -835,7 +925,7 @@ Asynchronous facade orchestrating input classification, URL cleaning, policy-awa
   - Web cassette testbench errors ([`CassetteError`](file:///home/src/wishenka/items/exceptions.py#L71) / [`CassetteMissError`](file:///home/src/wishenka/items/exceptions.py#L75)): explicitly re-raised (`except CassetteError: raise`) so unrecorded requests in offline `REPLAY` mode fail immediately instead of being masked as `fallback_reason="http_error"`.
   - Other network / HTTP errors: `fallback_reason="http_error"`.
   - A truncated or uncleanable link never reaches these handlers: `fallback_reason="invalid_url"` (see *Rejected links* above).
-  - AliExpress and Temu product-link checks: `fallback_reason="not_a_product_link"` and `"redirected_off_product"` (see *Product-link checks* above).
+  - AliExpress, Temu, and Miravia product-link checks: `fallback_reason="not_a_product_link"` and `"redirected_off_product"` (see *Product-link checks* above).
 - Prevents unhandled 500 errors and ensures Telegram Mini App users always retain access to a functional manual wish entry form, with the residual title and sanitized URL when available.
 
 #### Pooled requests and preview cache
@@ -1157,7 +1247,7 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
     into an explicit non-network `PreviewTransportConfig`. Normal preview still validates DNS.
     Recording and refresh use a separate pinned direct path and reject custom recorder transports.
 - **Reference Marketplace Cassette Catalog (`tests/cassettes/marketplaces/`)**:
-  - Contains 16 reference YAML cassettes: 10 sanitized cassettes covering the top-5 Russian marketplaces and 6 synthetic cassettes (Amazon.es, AliExpress and Temu, 2 each), across two scenarios (`product` and `antibot`) for 8 stores:
+  - Contains 18 reference YAML cassettes: 10 sanitized cassettes covering the top-5 Russian marketplaces and 8 synthetic cassettes (Amazon.es, AliExpress, Temu, and Miravia, 2 each), across two scenarios (`product` and `antibot`) for 9 stores:
     - **Ozon**: `ozon_product.yaml` (`200 OK` JSON-LD `Product` + OpenGraph), `ozon_antibot.yaml` (`403 Forbidden` Cloudflare / «Доступ ограничен»).
     - **Wildberries**: `wildberries_product.yaml` (`200 OK` JSON-LD `@graph` + `AggregateOffer`), `wildberries_antibot.yaml` (`403 Forbidden` Qrator / `qrator_jsid` / «Проверка браузера»).
     - **Yandex Market**: `yandex_market_product.yaml` (`200 OK` OpenGraph + JSON-LD), `yandex_market_antibot.yaml` (`200 OK` Yandex SmartCaptcha `<title>Почти готово...</title>` / `smartcaptcha`).
@@ -1166,6 +1256,7 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
     - **Amazon.es** (`WISHENKA-410`, synthetic): `amazon_es_product.yaml` (`200 OK`, request `https://www.amazon.es/dp/B0ABCD1234`, desktop markup with `#productTitle`, price block and `#landingImage`), `amazon_es_antibot.yaml` (`503 Service Unavailable` robot-check page with `/errors/validateCaptcha`). Both are hand-written, not recorded from the live site (header comment in each file), because real Amazon.es responses could not be captured. The `200 OK` captcha variant is built inline in `tests/test_amazon_es_support.py`, not stored as a cassette. Do not run `--mode refresh` on them blindly: a refresh replaces the synthetic content with whatever Amazon.es serves to the shared fetcher.
     - **AliExpress** (`WISHENKA-411`, synthetic): `aliexpress_product.yaml` (`200 OK`, request `https://www.aliexpress.com/item/1005005123456789.html?sku_id=12000032123456`, OpenGraph plus JSON-LD `Product` with `Offer` price `23.99` / `USD`), `aliexpress_antibot.yaml` (`403 Forbidden`, request `https://www.aliexpress.com/item/1005005123456789.html`, "Captcha Interception" page with an `x5secdata` token). Both are hand-written, not recorded from the live site (header comment in each file). The request URIs are the canonical form, because the preview service requests the canonical link and the cassette matches on the request URI. The `200 OK` challenge pages (`x5secdata`, `_____tmd_____`, `baxia-dialog`), the `503` page and all redirect cases are built inline in `tests/test_aliexpress_support.py`, not stored as cassettes. Do not run `--mode refresh` on them blindly; recording a real cassette from a dirty AliExpress link would also produce a URI the service never requests (see *Known limitations of AliExpress support*).
     - **Temu** (`WISHENKA-412`, synthetic): `temu_product.yaml` (`200 OK`, request `https://www.temu.com/x-g-601099512345678.html?sku_id=17592186044416`, OpenGraph plus JSON-LD `Product` with `Offer` price `14.99` / `USD`), `temu_antibot.yaml` (`403 Forbidden`, request `https://www.temu.com/slug-g-601099512345678.html`). Both are hand-written, not recorded from the live site (header comment in each file; the real site is bot-protected). The request URIs are the canonical form, because the preview service requests the canonical link and the cassette matches on the request URI. All redirect, `200 OK` protection-page and preview-cache cases are built inline in `tests/test_temu_support.py`, not stored as cassettes. Do not run `--mode refresh` on them blindly; recording a real cassette from a dirty Temu link would also produce a URI the service never requests (see *Known limitations of Temu support*).
+    - **Miravia** (`WISHENKA-413`, synthetic): `miravia_product.yaml` (`200 OK`, request `https://miravia.es/es/p/x-i1234567890-s9876543210.html`, OpenGraph plus JSON-LD `Product` with `Offer` `url` matching the request URI, `price` `"14.99"`, `priceCurrency` `"EUR"`), `miravia_antibot.yaml` (`403 Forbidden`, request `https://www.miravia.es/p/slug-i1234567890.html`). Both are hand-written synthetic fixtures, not recorded from the live site. All redirect, query-denylist, `200 OK` protection-page, and currency-null cases are built inline in `tests/test_miravia_support.py` and `tests/test_miravia_currency_repro.py`. Do not run `--mode refresh` on them blindly (see *Known limitations of Miravia support*).
 - **CLI Audit & Recording Utility (`python -m wishenka.items.cassettes`)**:
   - `--verify` (or `--mode replay`): Verifies all `*.yaml` cassettes in `--cassettes-dir` offline through `ItemPreviewService.fetch_preview`, asserting that `product` cassettes resolve with `is_fallback=False` and `antibot` cassettes degrade gracefully with `is_fallback=True`.
   - `--mode record|refresh --url <url> --output <path>` records or refreshes a cassette
@@ -1866,7 +1957,7 @@ chain without network or global DNS-cache changes. Missing interactions raise `C
 CLI commands for offline cassette verification and controlled recording/refresh:
 
 ```bash
-# Verify all 16 reference marketplace cassettes offline (product + antibot for 8 stores)
+# Verify all 18 reference marketplace cassettes offline (product + antibot for 9 stores)
 python -m wishenka.items.cassettes --verify
 
 # Record or refresh a single marketplace cassette with automatic header/cookie/URI sanitization
@@ -2019,13 +2110,15 @@ All events are logged via structured extra dictionaries under logger names `"wis
 
 | Event Name | Level | Key Context Fields | Trigger Condition |
 | :--- | :---: | :--- | :--- |
-| `marketplace_url_cleaned` | `INFO` | `url_domain`, `removed_params_count`, `removed_keys` | Stripped marketing tracking parameters from URL before fetch. `url_domain` is `null` when no host can be determined. The Temu rule (`WISHENKA-412`) logs it with the constant `url_domain="temu"`, the removed count and the removed key names only; the `goods_id` it keeps is not listed as removed. |
+| `marketplace_url_cleaned` | `INFO` | `url_domain`, `removed_params_count`, `removed_keys` | Stripped marketing tracking parameters from URL before fetch. `url_domain` is `null` when no host can be determined. The Temu rule (`WISHENKA-412`) logs it with `url_domain="temu"` (kept `goods_id` not listed as removed); the Miravia rule (`WISHENKA-413`) logs it with `url_domain="miravia"` for stripped `utm_*`, `gclid`, and `fbclid` keys. |
 | `marketplace_rule_matched` | `DEBUG` | `store_name`, `url_domain` | Target URL matched a registered marketplace rule. |
 | `amazon_fallback_applied` | `DEBUG` | `url_domain`, `filled_fields` (subset of `title`, `price`, `image`) | Amazon.es fallback layer ran for an Amazon.es page. Emitted on every Amazon.es extraction, with an empty `filled_fields` when nothing was filled. No values are logged. |
 | `amazon_price_ambiguous` | `DEBUG` | `candidates_count`, `is_range` | Amazon.es price skipped: several candidates or a single price range. Not emitted when there is no candidate. |
 | `amazon_fallback_skipped` | `WARNING` | — (traceback attached) | Unexpected exception inside the Amazon.es fallback; the layer is skipped and extraction continues. |
-| `strict_price_dropped` | `DEBUG` | `url_domain`, `reason` (`ambiguous_price` or `ambiguous_currency`) | Strict pricing (AliExpress, `WISHENKA-411`; Temu, `WISHENKA-412`) emptied price and currency: several distinct offer prices, or a price without an explicit currency. No values are logged. |
+| `strict_price_dropped` | `DEBUG` | `url_domain`, `reason` (`ambiguous_price` or `ambiguous_currency`) | Strict pricing (AliExpress, `WISHENKA-411`; Temu, `WISHENKA-412`; Miravia, `WISHENKA-413`) emptied price and currency: several distinct offer prices, or a price without an explicit currency. No values are logged. |
 | `strict_list_price_ignored` | `DEBUG` | `url_domain`, `reason="list_price_ignored"` | Strict pricing removed a list, strikethrough, SRP or MSRP `priceSpecification` before reading the price. No values are logged. |
+| `bound_offer_price_dropped` | `DEBUG` | `url_domain`, `reason` (`query_or_fragment`, `jsonld_budget_or_depth`, `jsonld_parse_error`, `product_or_offer_unbound`, `offer_url_or_value_invalid`) | Bound-offer pricing (`require_bound_offer=True`, Miravia `WISHENKA-413`) rejected price/currency extraction. No values are logged. |
+| `bound_offer_price_cleared` | `INFO` | `url_domain`, `reason="response_url_mismatch"` | `ItemPreviewService` cleared bound-offer `price` and `currency` because `target_url != response_url` after redirects (`WISHENKA-413`). |
 | `marketplace_rules_loaded` | `INFO` | `rules_path`, `marketplaces_count`, `tracking_prefixes_count`, `tracking_keys_count`, `tracking_value_rules_count` | Initial external marketplace & tracking rules file loaded into active snapshot. |
 | `marketplace_rules_reloaded` | `INFO` | `rules_path`, `marketplaces_count`, `tracking_prefixes_count`, `tracking_keys_count`, `tracking_value_rules_count` | External marketplace & tracking rules file hot-reloaded after `stat` change. |
 | `marketplace_rules_load_failed` | `ERROR` | `rules_path`, `error_type` | Initial load of external rules file failed; falls back to built-in defaults. |
@@ -2242,6 +2335,12 @@ In accordance with security requirements:
 - **Cause**: `not_a_product_link`: the link is on `temu.com` / `www.temu.com` but is not `/[<locale>/]<slug>-g-<id>.html` or `[/<locale>]/goods.html?goods_id=<id>` with an id of 8 to 20 ASCII digits (home page, search, short id, a locale outside `xx` / `xx-yy[y]`, a slug with unsafe characters, `..`, a malformed `%XX` or more than 200 characters); no request was made. `redirected_off_product`: the request was redirected to a page whose product id differs from the source, or to a host other than the two in scope (for example `m.temu.com`).
 - **Resolution**: Expected degradation. Ask the user for a full product link (`https://www.temu.com/<slug>-g-<id>.html`), or enter title and price manually. Links on other Temu hosts (`m.`, share and app-link hosts) are out of scope and keep the generic behavior (no Temu rule; the store name is what `derive_store_name` gives, the host after one leading `www.` is stripped, for example `m.temu.com`, and never `Temu`). Locale shapes outside the regex: [WISHENKA-464](https://pypost.atlassian.net/browse/WISHENKA-464).
 
+### 3d. Miravia Link Is Not a Product Page or Redirects Away (`fallback_reason="not_a_product_link"` / `"redirected_off_product"`)
+
+- **Symptom**: A Miravia link gives `is_fallback=True` with `price=None`, `currency=None`, and the user's residual text as the title. `item_preview_non_product_link` (`INFO`) or `item_preview_redirect_rejected` (`WARNING`) is logged.
+- **Cause**: `not_a_product_link`: the link is on `miravia.es` / `www.miravia.es` (without ports or credentials) but does not match 1 to 3 safe path segments ending in `-i<id>[-s<sku>].html` (6–20 ASCII digit product id, optional 1–20 digit SKU id), or has disallowed query characters or query length `> 2048`; no request was made. `redirected_off_product`: the request redirected to a page whose `(product_id, sku_id, kept_query, fragment)` identity differs from the source, or to a host outside `{miravia.es, www.miravia.es}`.
+- **Resolution**: Expected degradation. Ask the user for a direct Miravia product link (`https://www.miravia.es/p/<slug>-i<id>.html`) or enter title, price, and currency manually.
+
 ### 4. Anti-Bot Challenge Fallbacks (Cloudflare / Qrator / WAF / Turnstile / SmartCaptcha / Avito Firewall / 200 OK & 403 / 503)
 - **Symptom**: `ItemPreviewDTO` returns with `is_fallback=True` and `fallback_reason="anti_bot_challenge"`.
 - **Cause**: The remote store (e.g. Ozon, Wildberries, Yandex Market, Avito, Megamarket) uses anti-scraping mitigation returning HTTP 403, 429, 503, or `200 OK` HTML/JavaScript challenge pages (`_cf_chl_opt`, `turnstile`, `qrator`, `ddos-guard`, `smartcaptcha`, `showcaptcha`, `firewall-container`, `доступ ограничен`, `почти готово`, `проверка браузера`).
@@ -2251,6 +2350,8 @@ In accordance with security requirements:
 - **AliExpress** (`WISHENKA-411`): `x5secdata`, `_____tmd_____` and `baxia-dialog` in a `200 OK` body, or a `403`/`429`/`503` status, degrade to the fallback preview with the canonical `https://www.aliexpress.com/item/<id>.html` link and store name `AliExpress`. The three tokens are unverified (see *Known limitations of AliExpress support*).
 
 - **Temu** (`WISHENKA-412`): `403`/`429`/`503` and the generic signatures degrade to the fallback preview with the canonical Temu link and store name `Temu`. No Temu-specific token exists, so a `200 OK` protection page without a known token (and without a redirect off the product) is processed as a normal page: the card gets a junk title and an empty price with `is_fallback=False`. Resolution: edit title and price manually; adding verified signatures requires a real captured response ([WISHENKA-455](https://pypost.atlassian.net/browse/WISHENKA-455), [WISHENKA-456](https://pypost.atlassian.net/browse/WISHENKA-456)).
+
+- **Miravia** (`WISHENKA-413`): `403`/`429`/`503` and the generic signatures degrade to the fallback preview with the cleaned Miravia link, store name `Miravia`, `price=None`, and `currency=None`. No Miravia-specific token exists, so a `200 OK` protection page without a known token (and without a redirect off the product) is processed as a normal page (junk title, empty price/currency).
 
 ### Cassette Miss During Offline Replay (`CassetteMissError`)
 - **Symptom**: Running marketplace cassette tests (`pytest tests/test_marketplace_cassettes.py` or `python -m wishenka.items.cassettes --verify`) raises `CassetteMissError: No recorded interaction for GET <uri> in cassette <path>` and logs `event="cassette_miss"`.
@@ -2302,12 +2403,24 @@ In accordance with security requirements:
 - **Synthetic fixtures and request headers**: both Temu cassettes are hand-written; the shared fetcher sends an iPhone User-Agent and `Accept-Language: ru-RU`, which may change the layout, language and currency served. See [WISHENKA-445](https://pypost.atlassian.net/browse/WISHENKA-445).
 - **Tests**: `tests/test_temu_support.py` (offline) covers hosts, accepted inputs, canonical forms, the safe-slug rule, ASCII-digit hardening, strict pricing, store name, service wiring, redirects, anti-bot (inline cases), the cache path, the cassettes, compatibility guards for other stores and the log events.
 
+### 5e. Known limitations of Miravia support (`WISHENKA-413`)
+- **Unverified live Miravia URL structure, `-s<sku>` variant semantics, and HTML/JSON-LD markup**: only one indexed product URL was observed and both Miravia cassettes (`miravia_product.yaml`, `miravia_antibot.yaml`) are synthetic hand-written fixtures. If Miravia uses other product URL shapes, encodes variants in query parameters without matching `Offer.url`, or serves JS-rendered/non-JSON-LD pricing, `MiraviaRule` degrades safely to manual entry (`not_a_product_link` or `price=None, currency=None`). Tracked in [WISHENKA-466](https://pypost.atlassian.net/browse/WISHENKA-466).
+- **Potential tracking parameters remain in cleaned URLs**: `MiraviaRule` uses a minimal denylist (`utm_*`, `gclid`, `fbclid`) and includes all retained query segments in `product_identity`, so unconfirmed keys (`spm`, `scm`, `pvid`, `clicktrackinfo`, etc.) remain in saved links and query-parameter reordering on redirect triggers `redirected_off_product`. Tracked in [WISHENKA-467](https://pypost.atlassian.net/browse/WISHENKA-467).
+- **Conservative bound-offer price rejection**: `_bound_offer_price` drops price and currency whenever the cleaned URL has any query string or fragment, on `AggregateOffer` or OG/Microdata-only pages, when `Offer.url != base_url`, or on 3-decimal-digit strings (`"1.234"`, `"12,345 €"`). Tracked in [WISHENKA-468](https://pypost.atlassian.net/browse/WISHENKA-468).
+- **No Miravia anti-bot signatures; junk title possible**: no Miravia-specific tokens were added to `CHALLENGE_SIGNATURES` ([WISHENKA-444](https://pypost.atlassian.net/browse/WISHENKA-444), [WISHENKA-445](https://pypost.atlassian.net/browse/WISHENKA-445), [WISHENKA-455](https://pypost.atlassian.net/browse/WISHENKA-455), [WISHENKA-456](https://pypost.atlassian.net/browse/WISHENKA-456)).
+- **Non-canonicalized host/scheme/locale/slug variants and generic fallback**: `miravia.es` vs `www.miravia.es`, `http` vs `https`, locale prefixes, and differing slugs for the same `-i<id>` are preserved verbatim; URLs with ports, credentials, `> 3` path segments, or non-allowlisted query characters fall back to generic handling or `not_a_product_link`. Tracked in [WISHENKA-470](https://pypost.atlassian.net/browse/WISHENKA-470).
+- **Cross-rule helper dependency**: `MiraviaRule._identify` reuses `TemuRule`'s private `_temu_slug_is_safe` helper. Tracked in [WISHENKA-465](https://pypost.atlassian.net/browse/WISHENKA-465).
+- **Coupling of `strict_number_format` / `strict_offer_currencies` to `require_bound_offer`**: in `HtmlMetadataExtractor.extract`, `_bound_offer_price` / `_bound_price_value` only run when `require_bound_offer=True`; enabling `strict_number_format` or `strict_offer_currencies` alone does not enforce them yet. Tracked in [WISHENKA-469](https://pypost.atlassian.net/browse/WISHENKA-469).
+- **Shared marketplace debt**: off-list redirect target body download ([WISHENKA-457](https://pypost.atlassian.net/browse/WISHENKA-457)), opt-in strict pricing ([WISHENKA-458](https://pypost.atlassian.net/browse/WISHENKA-458)), non-Miravia degraded DTO `RUB` defaults ([WISHENKA-459](https://pypost.atlassian.net/browse/WISHENKA-459)), and AliExpress/Amazon.es input validation ([WISHENKA-462](https://pypost.atlassian.net/browse/WISHENKA-462)).
+- **Tests**: `tests/test_miravia_support.py` (`pytest.mark.timeout(15)`) and `tests/test_miravia_currency_repro.py` (`pytest.mark.timeout(30)`) cover Miravia URL recognition, denylist cleaning, bound-offer strict pricing, nullable currency propagation, API/web/bot empty-currency handling, and compatibility guards.
+
 ### 6. Unresolved Product Pricing (`price` is `None`)
 - **Symptom**: Product title and store name are extracted, but `price` is returned as `None`.
 - **Cause**: The remote HTML document loads prices dynamically via client-side JavaScript or hides them in shadow DOM components without standard Schema.org JSON-LD, OpenGraph, or Microdata markup.
 - **Amazon.es**: the price is intentionally left empty when the page shows several prices or a price range (event `amazon_price_ambiguous`).
 - **AliExpress**: price and currency are intentionally both empty when the page shows several distinct prices or a price without an explicit currency (events `strict_price_dropped`, `strict_list_price_ignored`; enable `DEBUG` for `wishenka.items.parser`). A bare `$` or `¥` is not treated as a currency.
 - **Temu** (`WISHENKA-412`): the same strict policy as AliExpress (price and currency both empty for several distinct prices or a price without an explicit currency; same events and `DEBUG` hint). Without any markup the price is also empty (no Temu fallback layer).
+- **Miravia** (`WISHENKA-413`): bound-offer strict policy (`require_bound_offer=True`, `strict_number_format=True`, `strict_offer_currencies=True`). Price and currency are both `None` when the URL has a query or fragment, when JSON-LD lacks a single `Product` with bound `Offer`s matching `Offer.url == base_url`, or when the price/currency is ambiguous (`bound_offer_price_dropped` at `DEBUG`, `bound_offer_price_cleared` at `INFO` on redirect mismatch).
 - **Resolution**: The user can specify the price manually in the wish creation form. For high-volume stores without server-rendered markup, add store-specific JSON extraction to `wishenka.items.marketplaces`.
 
 ### 7. Upstream Timeout Handling

@@ -1,0 +1,26 @@
+# Synthetic fixture (WISHENKA-413): hand-written, not recorded from the live site
+version: 1
+marketplace: miravia
+scenario: product
+interactions:
+  - recorded_at: "2026-12-02T00:00:00Z"
+    request:
+      method: GET
+      uri: https://miravia.es/es/p/x-i1234567890-s9876543210.html
+      headers: {}
+      body: null
+    response:
+      status:
+        code: 200
+        message: OK
+      http_version: HTTP/1.1
+      headers:
+        content-type:
+          - text/html; charset=utf-8
+      body:
+        string: |
+          <!DOCTYPE html><html><head>
+          <meta property="og:title" content="Synthetic product">
+          <meta property="og:image" content="https://plain.example/product.jpg">
+          <script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Synthetic product","offers":{"@type":"Offer","url":"https://miravia.es/es/p/x-i1234567890-s9876543210.html","price":"14.99","priceCurrency":"EUR"}}</script>
+          </head><body></body></html>

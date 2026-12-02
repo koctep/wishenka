@@ -17,7 +17,6 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
-from wishenka.currency import DEFAULT_CURRENCY
 from wishenka.db.migrations import migration_lock_path
 from wishenka.db.migrations import upgrade_to_head as upgrade_to_head
 from wishenka.items.models import ItemPriority
@@ -619,7 +618,7 @@ class WishlistStore:
                 description=str(ir.description) if ir.description is not None else None,
                 link=str(ir.link) if ir.link is not None else None,
                 price=price,
-                currency=str(ir.currency or DEFAULT_CURRENCY),
+                currency=ir.currency,
                 quantity=int(ir.quantity),
                 received_quantity=int(ir.received_quantity),
                 image_url=str(ir.image_url) if ir.image_url is not None else None,
@@ -1534,7 +1533,7 @@ class WishlistStore:
             description=None if item_row.description is None else str(item_row.description),
             link=None if item_row.link is None else str(item_row.link),
             price=item_row.price,
-            currency=str(item_row.currency or DEFAULT_CURRENCY),
+            currency=item_row.currency,
             quantity=int(item_row.quantity),
             received_quantity=int(item_row.received_quantity),
             image_url=None if item_row.image_url is None else str(item_row.image_url),

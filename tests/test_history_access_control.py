@@ -486,7 +486,7 @@ def test_migration_upgrade_purges_unverified_history_and_downgrade_refuses(
             )
         conn.commit()
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "purge_legacy_non_member_view_history")
     with sqlite3.connect(db_path) as conn:
         remaining = conn.execute(
             "SELECT user_id FROM wl_view_history WHERE wishlist_id = 1 ORDER BY user_id"

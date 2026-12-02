@@ -488,7 +488,7 @@ def create_capture_router(deps: Any) -> Router:
                     ("currency", "currency"),
                 ):
                     value = getattr(preview, source, None)
-                    if value is not None:
+                    if value is not None or (key == "currency" and preview.store_name == "Miravia"):
                         values[key] = value
             except Exception:
                 values["_preview_fallback"] = True

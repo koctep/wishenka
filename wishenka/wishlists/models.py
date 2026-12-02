@@ -128,7 +128,7 @@ class WishItem:
     description: str | None = None
     link: str | None = None
     price: int | float | None = None
-    currency: str = DEFAULT_CURRENCY
+    currency: str | None = DEFAULT_CURRENCY
     quantity: int = 1
     received_quantity: int = 0
     image_url: str | None = None
