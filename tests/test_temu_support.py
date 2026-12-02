@@ -996,6 +996,7 @@ def test_builtin_rules_end_with_temu_rule() -> None:
         "IkeaRule",
         "ZaraRule",
         "ZalandoRule",
+        "LegoRule",
     ]
 
 
