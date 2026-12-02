@@ -1330,6 +1330,141 @@ class LegoRule(BaseMarketplaceRule):
         return result
 
 
+_APPLE_HOSTS = frozenset({"apple.com", "www.apple.com"})
+_APPLE_PART_RE = re.compile(r"(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9_-]{4,16}")
+_APPLE_PART_REV_RE = re.compile(r"[A-Za-z0-9]{1,3}")
+_APPLE_SLUG_RE = re.compile(r"[A-Za-z0-9._~%,-]{1,160}")
+_APPLE_BUY_FAMILY_RE = re.compile(r"buy-[a-z0-9-]{2,32}")
+_APPLE_VARIANT_KEYS = (
+    "product",
+    "step",
+    "option",
+    "part",
+    "sku",
+    "variant",
+    "model",
+    "color",
+    "colour",
+    "finish",
+    "storage",
+    "capacity",
+    "memory",
+    "size",
+    "connectivity",
+    "case",
+    "band",
+)
+_APPLE_VARIANT_VAL_RE = re.compile(r"[A-Za-z0-9_.,/+ -]{1,96}")
+
+
+class AppleRule(BaseMarketplaceRule):
+    """Product recognition and tracking cleanup for Apple Spain (apple.com/es)."""
+
+    domains: tuple[str, ...] = ("apple.com",)
+    store_name: str = "Apple"
+    store_icon_url: str | None = None
+    store_name_overrides_page: bool = True
+    strict_pricing: bool = True
+    requires_product_url: bool = True
+    exact_domain_match: bool = True
+    allowed_hosts: frozenset[str] | None = _APPLE_HOSTS
+
+    def _identify_product(self, segments: list[str]) -> tuple[str, str] | None:
+        """Identify /es/shop/product/<part>[/<rev>][/<slug>] and return (pid, path)."""
+        part = segments[3]
+        if _APPLE_PART_RE.fullmatch(part) is None:
+            return None
+        if len(segments) == 4:
+            return f"apple:product:{part.lower()}", f"/es/shop/product/{part}"
+        if len(segments) == 5:
+            fifth = segments[4]
+            if _APPLE_PART_REV_RE.fullmatch(fifth) is not None:
+                pid = f"apple:product:{part.lower()}/{fifth.lower()}"
+            elif _APPLE_SLUG_RE.fullmatch(fifth) is not None:
+                pid = f"apple:product:{part.lower()}"
+            else:
+                return None
+            return pid, f"/es/shop/product/{part}/{fifth}"
+        if len(segments) == 6:
+            rev, slug = segments[4], segments[5]
+            if _APPLE_PART_REV_RE.fullmatch(rev) is None or _APPLE_SLUG_RE.fullmatch(slug) is None:
+                return None
+            return (
+                f"apple:product:{part.lower()}/{rev.lower()}",
+                f"/es/shop/product/{part}/{rev}/{slug}",
+            )
+        return None
+
+    def _identify_buy(self, family: str, segments: list[str]) -> tuple[str, str] | None:
+        """Identify /es/shop/buy-<family>/<model>[/<config>] and return (pid, path)."""
+        if len(segments) == 4:
+            model = segments[3]
+            if _APPLE_SLUG_RE.fullmatch(model) is None:
+                return None
+            return f"apple:{family}:{model.lower()}", f"/es/shop/{family}/{model}"
+        if len(segments) == 5:
+            model, config = segments[3], segments[4]
+            if _APPLE_SLUG_RE.fullmatch(model) is None or _APPLE_SLUG_RE.fullmatch(config) is None:
+                return None
+            return (
+                f"apple:{family}:{model.lower()}/{config.lower()}",
+                f"/es/shop/{family}/{model}/{config}",
+            )
+        return None
+
+    def _identify(self, url: str) -> tuple[str, str, list[tuple[str, str]]] | None:
+        """Return (product id, normalized path, query tuples) for an in-scope product link."""
+        parsed = _parse_safe_path_url(self, url)
+        if parsed is None:
+            return None
+        segments, _, query_str = parsed
+        if not (
+            len(segments) >= 4 and segments[0].lower() == "es" and segments[1].lower() == "shop"
+        ):
+            return None
+        section = segments[2].lower()
+        if section == "product":
+            identified = self._identify_product(segments)
+        elif _APPLE_BUY_FAMILY_RE.fullmatch(section) is not None:
+            identified = self._identify_buy(section, segments)
+        else:
+            return None
+        if identified is None:
+            return None
+        pid, normalized_path = identified
+        return pid, normalized_path, parse_qsl(query_str, keep_blank_values=True)
+
+    def _filter_variants(
+        self, query: list[tuple[str, str]]
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        return self._filter_variant_params(
+            query,
+            variant_keys=_APPLE_VARIANT_KEYS,
+            value_validator=_APPLE_VARIANT_VAL_RE.fullmatch,
+            dedup_as_removed=True,
+        )
+
+    def product_identity(self, url: str) -> str | None:
+        """Return product id (with retained variant params) for an in-scope product link."""
+        found = self._identify(url)
+        if found is None:
+            return None
+        pid, _, query = found
+        kept, _ = self._filter_variants(query)
+        return f"{pid}?{urlencode(kept)}" if kept else pid
+
+    def clean_url(self, url: str) -> str:
+        """Normalize an in-scope product URL and strip tracking/noise query parameters."""
+        found = self._identify(url)
+        if found is None:
+            return super().clean_url(url)
+        _, normalized_path, query = found
+        kept, removed = self._filter_variants(query)
+        result = urlunsplit(("https", "www.apple.com", normalized_path, urlencode(kept), ""))
+        self._log_url_cleaned(removed, url_domain="apple")
+        return result
+
+
 # Always-on rules, consulted before snapshot rules so an external rules file cannot drop them.
 _BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
     AmazonEsRule(),
@@ -1344,6 +1479,7 @@ _BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
     ZaraRule(),
     ZalandoRule(),
     LegoRule(),
+    AppleRule(),
 )
 
 _DEFAULT_RULES: tuple[MarketplaceRule, ...] = (
@@ -1473,6 +1609,7 @@ class MarketplaceRegistry:
 __all__ = [
     "AliExpressRule",
     "AmazonEsRule",
+    "AppleRule",
     "AvitoRule",
     "BaseMarketplaceRule",
     "ConfiguredMarketplaceRule",

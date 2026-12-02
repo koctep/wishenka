@@ -1,0 +1,29 @@
+# Synthetic fixture (WISHENKA-424): hand-written, not recorded from the live site.
+version: 1
+marketplace: apple
+scenario: antibot
+interactions:
+  - recorded_at: "2026-12-02T00:00:00Z"
+    request:
+      method: GET
+      uri: https://www.apple.com/es/shop/product/MTJV3ZM/A/airpods-pro-2
+      headers: {}
+      body: null
+    response:
+      status:
+        code: 403
+        message: Forbidden
+      http_version: HTTP/1.1
+      headers:
+        content-type:
+          - text/html; charset=utf-8
+      body:
+        string: |
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="utf-8">
+            <title>Access Denied</title>
+          </head>
+          <body>Access Denied</body>
+          </html>

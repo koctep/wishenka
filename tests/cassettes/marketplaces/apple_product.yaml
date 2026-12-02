@@ -1,0 +1,33 @@
+# Synthetic fixture (WISHENKA-424): hand-written, not recorded from the live site.
+version: 1
+marketplace: apple
+scenario: product
+interactions:
+  - recorded_at: "2026-12-02T00:00:00Z"
+    request:
+      method: GET
+      uri: https://www.apple.com/es/shop/product/MTJV3ZM/A/airpods-pro-2
+      headers: {}
+      body: null
+    response:
+      status:
+        code: 200
+        message: OK
+      http_version: HTTP/1.1
+      headers:
+        content-type:
+          - text/html; charset=utf-8
+      body:
+        string: |
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="utf-8">
+            <title>AirPods Pro (2.ª generación) - Apple (ES)</title>
+            <meta property="og:title" content="AirPods Pro (2.ª generación) con estuche MagSafe (USB-C)">
+            <meta property="og:site_name" content="Apple (España)">
+            <meta property="og:image" content="https://plain.example/airpods-pro-2.jpg">
+            <script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"AirPods Pro (2.ª generación) con estuche MagSafe (USB-C)","offers":{"@type":"Offer","url":"https://www.apple.com/es/shop/product/MTJV3ZM/A/airpods-pro-2","price":"279,00","priceCurrency":"EUR"}}</script>
+          </head>
+          <body></body>
+          </html>
