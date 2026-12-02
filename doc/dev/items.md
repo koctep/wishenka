@@ -192,6 +192,19 @@ The `wishenka.items` package and its integration with `wishenka.wishlists` imple
      redirects by `ItemPreviewService`. Other Apple hosts (`store.apple.com`, `apps.apple.com`,
      `support.apple.com`, `developer.apple.com`), regions (`/us/shop/...`, `/shop/product/...`), and
      subdomains are not supported and keep their previous behavior.
+   - Supported international store: **Carrefour** (`WISHENKA-425`), an always-on built-in rule for
+     exactly two hosts (`carrefour.es`, `www.carrefour.es`) without ports or credentials that
+     recognizes product paths ending in `/p` with at least 3 segments (`/<category-or-slug>/.../<id>/p`,
+     normalizing trailing slashes and case of `/p`), excludes non-product prefixes (`carrito`,
+     `checkout`, `mi-cuenta`, `login`, `registro`, `buscar`, `tiendas`, `club-carrefour`), validates
+     product IDs (`R-...`, `VC4A...`, or 5–32 char numeric/alphanumeric SKU with at least one digit),
+     keeps an allowlist of 1P/3P offer & variant query parameters (`offer`, `offer_id`, `seller`,
+     `seller_id`, `variant`, `sku`, `sku_id`, `color`, `colour`, `size`, `talla`, `capacity`),
+     canonicalizes product links to `https://www.carrefour.es/.../p`, forces `store_name="Carrefour"`
+     (`store_name_overrides_page=True`), and applies strict price and currency extraction
+     (`strict_pricing=True`, see sections 2, 5, and 6). Subdomains (`viajes.carrefour.es`,
+     `pass.carrefour.es`, `serviciosfinancieros.carrefour.es`) and other country domains
+     (`carrefour.fr`, `carrefour.it`, etc.) are not supported and keep their previous behavior.
    - Resolves canonical store names and platform aliases (e.g. `wb.ru` $\rightarrow$ `Wildberries`, `m.avito.ru` $\rightarrow$ `Авито`).
 3. **Server-Side Request Forgery (SSRF) Defense**:
    - Multi-layered defense-in-depth driven by an immutable [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L49-L77) resolved from [`Settings`](file:///home/src/wishenka/config.py#L68-L205) (`WISHENKA_SSRF_*` environment variables / `.env`), preventing outbound calls to internal infrastructure, local loops, cloud metadata services, and unroutable addresses:
@@ -333,23 +346,23 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - **Single-pass `_identify` -> `clean_url` pattern (`WISHENKA-465`)**:
       - `AmazonEsRule`, `AliExpressRule`, `TemuRule`, `MiraviaRule`, `ElCorteInglesRule`,
         `PcComponentesRule`, `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, `ZaraRule`,
-        `ZalandoRule`, `LegoRule`, and `AppleRule` all declare `exact_domain_match = True` and
+        `ZalandoRule`, `LegoRule`, `AppleRule`, and `CarrefourRule` all declare `exact_domain_match = True` and
         `allowed_hosts` (`_AMAZON_ES_HOSTS`, `_ALIEXPRESS_HOSTS`, `_TEMU_HOSTS`, `_MIRAVIA_HOSTS`,
         `_ELCORTEINGLES_HOSTS`, `_PCCOMPONENTES_HOSTS`, `_MEDIAMARKT_HOSTS`, `_DECATHLON_HOSTS`,
-        `_IKEA_HOSTS`, `_ZARA_HOSTS`, `_ZALANDO_HOSTS`, `_LEGO_HOSTS`, `_APPLE_HOSTS`).
+        `_IKEA_HOSTS`, `_ZARA_HOSTS`, `_ZALANDO_HOSTS`, `_LEGO_HOSTS`, `_APPLE_HOSTS`, `_CARREFOUR_HOSTS`).
       - `AmazonEsRule.clean_url` delegates authority/host validation, `th`/`psc` variant filtering
         (`dedup_as_removed=False`), and logging to `_parse_allowed_url`, `_filter_variant_params`,
         and `_log_url_cleaned`.
       - `AliExpressRule`, `TemuRule`, `MiraviaRule`, `ElCorteInglesRule`, `PcComponentesRule`,
-        `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, `ZaraRule`, `ZalandoRule`, `LegoRule`, and
-        `AppleRule` each implement a single-pass `_identify(url)` helper returning the parsed product
+        `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, `ZaraRule`, `ZalandoRule`, `LegoRule`,
+        `AppleRule`, and `CarrefourRule` each implement a single-pass `_identify(url)` helper returning the parsed product
         identity together with the query/path state so both `product_identity(url)` and
         `clean_url(url)` perform one parse and validation pass (`AliExpressRule`, `TemuRule`,
         `ElCorteInglesRule`, `PcComponentesRule`, `MediaMarktRule`, `DecathlonRule`, `IkeaRule`,
-        `ZaraRule`, `ZalandoRule`, `LegoRule`, and `AppleRule` also use `_parse_allowed_url`,
+        `ZaraRule`, `ZalandoRule`, `LegoRule`, `AppleRule`, and `CarrefourRule` also use `_parse_allowed_url`,
         `_filter_variant_params`, and `_log_url_cleaned`; `ElCorteInglesRule`, `PcComponentesRule`,
-        `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, `ZaraRule`, `ZalandoRule`, `LegoRule`, and
-        `AppleRule` share `_parse_safe_path_url` for URL length, ASCII, scheme/port/params, and
+        `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, `ZaraRule`, `ZalandoRule`, `LegoRule`,
+        `AppleRule`, and `CarrefourRule` share `_parse_safe_path_url` for URL length, ASCII, scheme/port/params, and
         path-segment safety validation; `MiraviaRule` uses `_log_url_cleaned` and still shares
         `_temu_slug_is_safe` with `TemuRule`, tracked for renaming in `WISHENKA-471`).
     - The service reads these through `isinstance(rule, BaseMarketplaceRule)`, so a rule object
@@ -898,6 +911,58 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - **Logging**: when parameters are removed, `marketplace_url_cleaned` is logged with
       `url_domain="apple"`, `removed_params_count`, and `removed_keys`.
     - **Idempotence**: cleaning an already canonical link returns it unchanged.
+  - **Carrefour (`CarrefourRule`, `WISHENKA-425`)**: `("carrefour.es",)`, store name `"Carrefour"`,
+    `store_name_overrides_page = True`, `strict_pricing = True`, `requires_product_url = True`,
+    `exact_domain_match = True`,
+    `allowed_hosts = _CARREFOUR_HOSTS = frozenset({"carrefour.es", "www.carrefour.es"})`. Like the other
+    built-in rules, it is not part of `_DEFAULT_RULES` (see *Always-on built-in rules* below).
+    - **Hosts (exactly two)**: `carrefour.es` and `www.carrefour.es` (case-insensitive), with no port
+      and no credentials (`exact_domain_match=True` and `allowed_hosts` enforced via
+      `_parse_allowed_url` / `matches_host`). Any subdomain (`viajes.carrefour.es`,
+      `pass.carrefour.es`, `serviciosfinancieros.carrefour.es`), trailing-dot host, other regional TLD
+      (`carrefour.fr`, `carrefour.it`, etc.), or URL with a port or credentials is out of scope and
+      keeps generic behavior.
+    - **Accepted inputs & path validation (shared `_parse_safe_path_url`)**:
+      - Reuses `_parse_safe_path_url(self, url)` (same length `<= 4096`, printable ASCII,
+        `http`/`https`, no port, no `;params`, and safe segment checks as `ElCorteInglesRule`,
+        `PcComponentesRule`, `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, `ZaraRule`, `ZalandoRule`,
+        `LegoRule`, and `AppleRule`), normalizing optional trailing slashes to no trailing slash.
+      - Requires `len(segments) >= 3` and `segments[-1].lower() == "p"`, rejects first segments in
+        `_CARREFOUR_NON_PRODUCT_PREFIXES` (`carrito`, `checkout`, `mi-cuenta`, `login`, `registro`,
+        `buscar`, `tiendas`, `club-carrefour`), and validates preceding slug segments against
+        `_CARREFOUR_SLUG_RE` (`[A-Za-z0-9._~%,-]{1,160}`).
+      - Validates product ID (`segments[-2]`) against three formats: `_CARREFOUR_R_ID_RE`
+        (`R-[A-Za-z0-9_-]{3,64}`, case-insensitive, covering 1P `R-...` and 3P `R-VC4AECOMM-...`),
+        `_CARREFOUR_VC4A_ID_RE` (`VC4A[A-Za-z0-9_-]{1,64}`, case-insensitive), or `_CARREFOUR_NUM_ID_RE`
+        (`(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{5,32}`, numeric/alphanumeric SKU with at least one
+        digit). Identity is `carrefour:<id>` lowercased (e.g. `carrefour:r-521004268`,
+        `carrefour:r-vc4aecomm-432352b`).
+    - **1P/3P & variant allowlist & canonicalization**:
+      - Only allowlisted keys (`_CARREFOUR_VARIANT_KEYS`: `offer`, `offer_id`, `seller`, `seller_id`,
+        `variant`, `sku`, `sku_id`, `color`, `colour`, `size`, `talla`, `capacity`, matched
+        case-insensitively in `_CARREFOUR_VARIANT_KEYS` declaration order) whose values match
+        `_CARREFOUR_VARIANT_VAL_RE` (`[A-Za-z0-9_.-]{1,64}`) survive; duplicate keys are
+        deduplicated (`dedup_as_removed=True`) and all other parameters (`utm_*`, `gclid`,
+        `fbclid`, `ic_source`, `ic_medium`, `ref`, etc.) are stripped.
+      - Canonicalizes in-scope product links to `https://www.carrefour.es/<...>/<id>/p[?<kept>]`
+        (scheme forced to `https`, host forced to `www.carrefour.es`, terminal `/p` lowercased,
+        trailing slash and fragment dropped).
+    - **1P vs 3P store name & strict pricing**: `store_name_overrides_page=True` keeps
+      `store_name="Carrefour"` even when a 3P marketplace seller sets `og:site_name` or
+      `offers.seller.name` (e.g. `"Bodega Directa SL"`). `strict_pricing=True` parses Spanish EUR
+      formats and drops both price and currency on missing/unrecognized currency or ambiguous
+      offers.
+    - **Anti-bot degradation**: HTTP `403`/`429`/`503` and existing generic `CHALLENGE_SIGNATURES`
+      degrade safely to `ItemPreviewDTO(is_fallback=True, fallback_reason="anti_bot_challenge")`
+      with `store_name="Carrefour"` and `price=None`.
+    - **Product identity**: `product_identity` returns `f"{pid}?{urlencode(kept)}"` when variant
+      parameters are retained, otherwise `pid`, and `None` for any non-matching or invalid URL.
+    - **Generic fallback**: a link on `carrefour.es` / `www.carrefour.es` without a recognized
+      `.../<id>/p` path, with credentials, or with a malformed port falls back to
+      `super().clean_url(url)` and degrades with `not_a_product_link` before network I/O.
+    - **Logging**: when parameters are removed, `marketplace_url_cleaned` is logged with
+      `url_domain="carrefour"`, `removed_params_count`, and `removed_keys`.
+    - **Idempotence**: cleaning an already canonical link returns it unchanged.
 - **External Rules Schema & Hot-Reload Manager ([`wishenka/items/rules_config.py`](file:///home/src/wishenka/items/rules_config.py))**:
   - **Pydantic v2 Schemas** (`ConfigDict(frozen=True, extra="forbid")`):
     - [`MarketplaceRulesFileConfig`](file:///home/src/wishenka/items/rules_config.py#L168-L177): `version: Literal[1] = 1`, `tracking: TrackingConfig`, `marketplaces: tuple[MarketplaceRuleConfig, ...]` (defaults to `DEFAULT_MARKETPLACE_CONFIGS`).
@@ -911,11 +976,11 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - `configure(path)` loads initial rules (or resets to defaults when `path` is `None`/blank). `reload_if_changed()` compares `(st_mtime_ns, st_size, st_ino)` via `os.stat` (skipping unchanged files and repeated failed stat signatures), and `reload()` forces a reload.
     - Fault tolerance: on `OSError`, `yaml.YAMLError`, `json.JSONDecodeError`, `ValueError`, or `ValidationError`, preserves the last valid `MarketplaceRulesSnapshot` (or built-in defaults on initial load failure) and logs `marketplace_rules_load_failed` / `marketplace_rules_reload_failed`.
 - **Always-on built-in rules (`_BUILTIN_RULES`)**:
-  - `_BUILTIN_RULES = (AmazonEsRule(), AliExpressRule(), TemuRule(), MiraviaRule(), ElCorteInglesRule(), PcComponentesRule(), MediaMarktRule(), DecathlonRule(), IkeaRule(), ZaraRule(), ZalandoRule(), LegoRule(), AppleRule())`
+  - `_BUILTIN_RULES = (AmazonEsRule(), AliExpressRule(), TemuRule(), MiraviaRule(), ElCorteInglesRule(), PcComponentesRule(), MediaMarktRule(), DecathlonRule(), IkeaRule(), ZaraRule(), ZalandoRule(), LegoRule(), AppleRule(), CarrefourRule())`
     is consulted by `MarketplaceRegistry.get_rule` before the snapshot rules. It is independent of
     the active `MarketplaceRulesSnapshot`, so `MarketplaceRegistry.configure(path)` with an external
     rules file, a reload or a failed reload cannot remove Amazon.es, AliExpress, Temu, Miravia,
-    El Corte Inglés, PcComponentes, MediaMarkt, Decathlon, IKEA, Zara, Zalando, LEGO or Apple support. The rules are not configurable
+    El Corte Inglés, PcComponentes, MediaMarkt, Decathlon, IKEA, Zara, Zalando, LEGO, Apple or Carrefour support. The rules are not configurable
     through the external file (hosts, parameter allowlists/denylists, path patterns and store names
     are constants in the code).
   - Because the built-in rules are consulted first, an external file entry that lists
@@ -1769,7 +1834,7 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
     into an explicit non-network `PreviewTransportConfig`. Normal preview still validates DNS.
     Recording and refresh use a separate pinned direct path and reject custom recorder transports.
 - **Reference Marketplace Cassette Catalog (`tests/cassettes/marketplaces/`)**:
-  - Contains 36 reference YAML cassettes: 10 sanitized cassettes covering the top-5 Russian marketplaces and 26 synthetic cassettes (Amazon.es, AliExpress, Temu, Miravia, El Corte Inglés, PcComponentes, MediaMarkt, Decathlon, IKEA, Zara, Zalando, LEGO, and Apple, 2 each), across two scenarios (`product` and `antibot`) for 18 stores:
+  - Contains 39 reference YAML cassettes: 10 sanitized cassettes covering the top-5 Russian marketplaces and 29 synthetic cassettes (Amazon.es, AliExpress, Temu, Miravia, El Corte Inglés, PcComponentes, MediaMarkt, Decathlon, IKEA, Zara, Zalando, LEGO, and Apple with 2 each, plus Carrefour with 3), across `product` (`product_1p` / `product_3p` for Carrefour) and `antibot` scenarios for 19 stores:
     - **Ozon**: `ozon_product.yaml` (`200 OK` JSON-LD `Product` + OpenGraph), `ozon_antibot.yaml` (`403 Forbidden` Cloudflare / «Доступ ограничен»).
     - **Wildberries**: `wildberries_product.yaml` (`200 OK` JSON-LD `@graph` + `AggregateOffer`), `wildberries_antibot.yaml` (`403 Forbidden` Qrator / `qrator_jsid` / «Проверка браузера»).
     - **Yandex Market**: `yandex_market_product.yaml` (`200 OK` OpenGraph + JSON-LD), `yandex_market_antibot.yaml` (`200 OK` Yandex SmartCaptcha `<title>Почти готово...</title>` / `smartcaptcha`).
@@ -1788,6 +1853,7 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
     - **Zalando** (`WISHENKA-420`, synthetic): `zalando_product.yaml` (`200 OK`, request `https://www.zalando.es/nike-sportswear-air-max-sneakers-bajos-ni112o0bt-a11.html`, OpenGraph plus JSON-LD `Product` with `Offer` `price` `"79.95"`, `priceCurrency` `"EUR"`), `zalando_antibot.yaml` (`403 Forbidden`, request `https://www.zalando.es/nike-sportswear-air-max-sneakers-bajos-ni112o0bt-a11.html`, `"Access Denied"`). Both are hand-written synthetic fixtures, not recorded from the live site (the real site may apply WAF/anti-bot protection). All redirect (including `zln.do`), variant/offer-allowlist, Spanish EUR pricing, and `200 OK` protection-page cases are built inline in `tests/test_zalando_support.py`. Do not run `--mode refresh` on them blindly (see *Known limitations of Zalando support*).
     - **LEGO** (`WISHENKA-423`, synthetic): `lego_product.yaml` (`200 OK`, request `https://www.lego.com/es-es/product/the-lord-of-the-rings-rivendell-10316`, OpenGraph plus JSON-LD `Product` with `Offer` `price` `"499,99"`, `priceCurrency` `"EUR"`), `lego_antibot.yaml` (`403 Forbidden`, request `https://www.lego.com/es-es/product/the-lord-of-the-rings-rivendell-10316`, `"Access Denied"`). Both are hand-written synthetic fixtures, not recorded from the live site (the real site may apply WAF/anti-bot protection). All redirect (including `lego.build`), variant/offer-allowlist, Spanish EUR pricing, and `200 OK` protection-page cases are built inline in `tests/test_lego_support.py`. Do not run `--mode refresh` on them blindly (see *Known limitations of LEGO support*).
     - **Apple** (`WISHENKA-424`, synthetic): `apple_product.yaml` (`200 OK`, request `https://www.apple.com/es/shop/product/MTJV3ZM/A/airpods-pro-2`, OpenGraph plus JSON-LD `Product` with `Offer` `price` `"279,00"`, `priceCurrency` `"EUR"`), `apple_antibot.yaml` (`403 Forbidden`, request `https://www.apple.com/es/shop/product/MTJV3ZM/A/airpods-pro-2`, `"Access Denied"`). Both are hand-written synthetic fixtures, not recorded from the live site (the real site may apply WAF/anti-bot protection). All redirect (including `apple.co`), configurator/variant-allowlist, Spanish EUR pricing, and `200 OK` protection-page cases are built inline in `tests/test_apple_support.py`. Do not run `--mode refresh` on them blindly (see *Known limitations of Apple support*).
+    - **Carrefour** (`WISHENKA-425`, synthetic): `carrefour_product_1p.yaml` (`200 OK`, request `https://www.carrefour.es/supermercado/aceite-de-oliva-virgen-extra-carbonell-1-l/R-521004268/p`, OpenGraph plus JSON-LD `Product` with `Offer` `price` `"9,49"`, `priceCurrency` `"EUR"`, `seller` `"Carrefour"`), `carrefour_product_3p.yaml` (`200 OK`, request `https://www.carrefour.es/bodega/aperol-licores/R-VC4AECOMM-432352b/p`, OpenGraph `og:site_name` `"Bodega Directa SL"` plus JSON-LD `Product` with `Offer` `price` `"14,95"`, `priceCurrency` `"EUR"`, `seller` `"Bodega Directa SL"`), `carrefour_antibot.yaml` (`403 Forbidden`, request `https://www.carrefour.es/supermercado/aceite-de-oliva-virgen-extra-carbonell-1-l/R-521004268/p`, `"Access Denied"`). All three are hand-written synthetic fixtures, not recorded from the live site (the real site may apply WAF/anti-bot protection). All redirect, 1P/3P & variant-allowlist, Spanish EUR pricing, and `200 OK` protection-page cases are built inline in `tests/test_carrefour_support.py`. Do not run `--mode refresh` on them blindly (see *Known limitations of Carrefour support*).
 - **CLI Audit & Recording Utility (`python -m wishenka.items.cassettes`)**:
   - `--verify` (or `--mode replay`): Verifies all `*.yaml` cassettes in `--cassettes-dir` offline through `ItemPreviewService.fetch_preview`, asserting that `product` cassettes resolve with `is_fallback=False` and `antibot` cassettes degrade gracefully with `is_fallback=True`.
   - `--mode record|refresh --url <url> --output <path>` records or refreshes a cassette
@@ -3001,6 +3067,12 @@ In accordance with security requirements:
 - **Shared marketplace debt**: off-list redirect target body download ([WISHENKA-457](https://pypost.atlassian.net/browse/WISHENKA-457)), opt-in strict pricing ([WISHENKA-458](https://pypost.atlassian.net/browse/WISHENKA-458)), degraded DTO `DEFAULT_CURRENCY` (`RUB`) defaults ([WISHENKA-459](https://pypost.atlassian.net/browse/WISHENKA-459)), and input-validation alignment across older rules ([WISHENKA-462](https://pypost.atlassian.net/browse/WISHENKA-462)).
 - **Tests**: `tests/test_apple_support.py` (`pytest.mark.timeout(15)`, offline `_offline_dns`) covers hosts, `/es/shop/product/<part>[/<rev>][/<slug>]` and `/es/shop/buy-<family>/<model>[/<config>]` paths (trailing-slash normalization and non-`/es/shop/` rejection), variant/configurator allowlist & tracking stripping & canonicalization, Spanish EUR pricing & strict pricing drops, `store_name="Apple"`, service wiring, `apple.co` redirects, SSRF blocking, anti-bot degradation, cassettes, and compatibility guards.
 
+### 5o. Known limitations of Carrefour support (`WISHENKA-425`)
+- **Unverified live `carrefour.es` 1P/3P URLs, short-link redirects, product paths, offer/variant query keys, and HTML/JSON-LD markup**: because `carrefour.es` may apply WAF/anti-bot protection, all three Carrefour cassettes (`carrefour_product_1p.yaml`, `carrefour_product_3p.yaml`, `carrefour_antibot.yaml`) are synthetic hand-written fixtures, and the product path rules (`.../<id>/p` with `_CARREFOUR_SLUG_RE`, `_CARREFOUR_R_ID_RE`, `_CARREFOUR_VC4A_ID_RE`, `_CARREFOUR_NUM_ID_RE`, and `_CARREFOUR_NON_PRODUCT_PREFIXES`), `_CARREFOUR_VARIANT_KEYS` (`offer`, `offer_id`, `seller`, `seller_id`, `variant`, `sku`, `sku_id`, `color`, `colour`, `size`, `talla`, `capacity`), `_CARREFOUR_VARIANT_VAL_RE` (`[A-Za-z0-9_.-]{1,64}`), and external short-link HTTP redirect behavior are not verified against live responses. Unrecognized product paths, subdomains (`viajes.carrefour.es`, `pass.carrefour.es`, `serviciosfinancieros.carrefour.es`), other country domains (`carrefour.fr`, `carrefour.it`, etc.), or short-link pages returning intermediate JS/HTML instead of HTTP 30x redirects degrade safely to `not_a_product_link` or `redirected_off_product`; unlisted query keys or values outside `[A-Za-z0-9_.-]{1,64}` are stripped; and pages lacking structured data, using JS-rendered pricing, or embedding multiple differing 1P/3P `Offer`s without single-offer disambiguation degrade to manual entry (`price=None`). Note that `BaseMarketplaceRule._filter_variant_params` canonicalizes retained query parameters in `_CARREFOUR_VARIANT_KEYS` declaration order so parameter reordering across redirects does not cause false `redirected_off_product` mismatches. Tracked in [WISHENKA-491](https://pypost.atlassian.net/browse/WISHENKA-491).
+- **No Carrefour-specific anti-bot signatures; junk title possible**: no Carrefour-specific tokens were added to `CHALLENGE_SIGNATURES` ([WISHENKA-444](https://pypost.atlassian.net/browse/WISHENKA-444), [WISHENKA-445](https://pypost.atlassian.net/browse/WISHENKA-445), [WISHENKA-455](https://pypost.atlassian.net/browse/WISHENKA-455), [WISHENKA-456](https://pypost.atlassian.net/browse/WISHENKA-456)). HTTP `403`/`429`/`503` and existing generic signatures trigger `anti_bot_challenge`, but an HTTP `200 OK` protection page without known generic tokens is parsed as a normal page.
+- **Shared marketplace debt**: off-list redirect target body download ([WISHENKA-457](https://pypost.atlassian.net/browse/WISHENKA-457)), opt-in strict pricing ([WISHENKA-458](https://pypost.atlassian.net/browse/WISHENKA-458)), degraded DTO `DEFAULT_CURRENCY` (`RUB`) defaults ([WISHENKA-459](https://pypost.atlassian.net/browse/WISHENKA-459)), and input-validation alignment across older rules ([WISHENKA-462](https://pypost.atlassian.net/browse/WISHENKA-462)).
+- **Tests**: `tests/test_carrefour_support.py` (`pytest.mark.timeout(15)`, offline `_offline_dns`) covers hosts, `.../<id>/p` paths (`R-...`, `VC4A...`, and numeric/alphanumeric SKU IDs, trailing-slash and `/P` normalization, non-product prefix & subdomain rejection), 1P/3P & variant allowlist & tracking stripping & canonicalization, Spanish EUR pricing & strict pricing drops, `store_name="Carrefour"` override for 3P sellers, service wiring, SSRF blocking, anti-bot degradation, cassettes, and compatibility guards.
+
 ### 6. Unresolved Product Pricing (`price` is `None`)
 - **Symptom**: Product title and store name are extracted, but `price` is returned as `None`.
 - **Cause**: The remote HTML document loads prices dynamically via client-side JavaScript or hides them in shadow DOM components without standard Schema.org JSON-LD, OpenGraph, or Microdata markup.
@@ -3017,6 +3089,7 @@ In accordance with security requirements:
 - **Zalando** (`WISHENKA-420`): strict pricing (`strict_pricing=True`, `require_bound_offer=False`). Spanish EUR formats (`12,34 €`, `1.234,56 €`, `1 234,56 €`, `€ 9,99`, `12,34 EUR`, `EUR 12,34`) are parsed; price and currency are both dropped when currency is missing/unrecognized or offers are ambiguous (`strict_price_dropped`, `strict_list_price_ignored`). Degraded DTOs keep `DEFAULT_CURRENCY` (`RUB`) with `price=None` (tracked in `WISHENKA-459`).
 - **LEGO** (`WISHENKA-423`): strict pricing (`strict_pricing=True`, `require_bound_offer=False`). Spanish EUR formats (`12,34 €`, `1.234,56 €`, `1 234,56 €`, `€ 9,99`, `12,34 EUR`, `EUR 12,34`) are parsed; price and currency are both dropped when currency is missing/unrecognized or offers are ambiguous (`strict_price_dropped`, `strict_list_price_ignored`). Degraded DTOs keep `DEFAULT_CURRENCY` (`RUB`) with `price=None` (tracked in `WISHENKA-459`).
 - **Apple** (`WISHENKA-424`): strict pricing (`strict_pricing=True`, `require_bound_offer=False`). Spanish EUR formats (`12,34 €`, `1.234,56 €`, `1 234,56 €`, `€ 9,99`, `12,34 EUR`, `EUR 12,34`) are parsed; price and currency are both dropped when currency is missing/unrecognized or offers are ambiguous (`strict_price_dropped`, `strict_list_price_ignored`). Degraded DTOs keep `DEFAULT_CURRENCY` (`RUB`) with `price=None` (tracked in `WISHENKA-459`).
+- **Carrefour** (`WISHENKA-425`): strict pricing (`strict_pricing=True`, `require_bound_offer=False`). Spanish EUR formats (`12,34 €`, `1.234,56 €`, `1 234,56 €`, `€ 9,99`, `12,34 EUR`, `EUR 12,34`) are parsed; price and currency are both dropped when currency is missing/unrecognized or offers are ambiguous (`strict_price_dropped`, `strict_list_price_ignored`). Degraded DTOs keep `DEFAULT_CURRENCY` (`RUB`) with `price=None` (tracked in `WISHENKA-459`).
 - **Resolution**: The user can specify the price manually in the wish creation form. For high-volume stores without server-rendered markup, add store-specific JSON extraction to `wishenka.items.marketplaces`.
 
 ### 7. Upstream Timeout Handling

@@ -1465,6 +1465,106 @@ class AppleRule(BaseMarketplaceRule):
         return result
 
 
+_CARREFOUR_HOSTS = frozenset({"carrefour.es", "www.carrefour.es"})
+_CARREFOUR_NON_PRODUCT_PREFIXES = frozenset(
+    {
+        "carrito",
+        "checkout",
+        "mi-cuenta",
+        "login",
+        "registro",
+        "buscar",
+        "tiendas",
+        "club-carrefour",
+    }
+)
+_CARREFOUR_SLUG_RE = re.compile(r"[A-Za-z0-9._~%,-]{1,160}")
+_CARREFOUR_R_ID_RE = re.compile(r"R-[A-Za-z0-9_-]{3,64}", re.IGNORECASE)
+_CARREFOUR_VC4A_ID_RE = re.compile(r"VC4A[A-Za-z0-9_-]{1,64}", re.IGNORECASE)
+_CARREFOUR_NUM_ID_RE = re.compile(r"(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{5,32}")
+_CARREFOUR_VARIANT_KEYS = (
+    "offer",
+    "offer_id",
+    "seller",
+    "seller_id",
+    "variant",
+    "sku",
+    "sku_id",
+    "color",
+    "colour",
+    "size",
+    "talla",
+    "capacity",
+)
+_CARREFOUR_VARIANT_VAL_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+class CarrefourRule(BaseMarketplaceRule):
+    """Product recognition and tracking cleanup for Carrefour Spain (carrefour.es)."""
+
+    domains: tuple[str, ...] = ("carrefour.es",)
+    store_name: str = "Carrefour"
+    store_icon_url: str | None = None
+    store_name_overrides_page: bool = True
+    strict_pricing: bool = True
+    requires_product_url: bool = True
+    exact_domain_match: bool = True
+    allowed_hosts: frozenset[str] | None = _CARREFOUR_HOSTS
+
+    def _identify(self, url: str) -> tuple[str, str, list[tuple[str, str]]] | None:
+        """Return (product id, normalized path, query tuples) for an in-scope product link."""
+        parsed = _parse_safe_path_url(self, url)
+        if parsed is None:
+            return None
+        segments, _, query_str = parsed
+        if len(segments) < 3 or segments[-1].lower() != "p":
+            return None
+        if segments[0].lower() in _CARREFOUR_NON_PRODUCT_PREFIXES:
+            return None
+        if any(_CARREFOUR_SLUG_RE.fullmatch(seg) is None for seg in segments[:-2]):
+            return None
+        raw_id = segments[-2]
+        if (
+            _CARREFOUR_R_ID_RE.fullmatch(raw_id) is None
+            and _CARREFOUR_VC4A_ID_RE.fullmatch(raw_id) is None
+            and _CARREFOUR_NUM_ID_RE.fullmatch(raw_id) is None
+        ):
+            return None
+        pid = f"carrefour:{raw_id.lower()}"
+        normalized_path = "/" + "/".join(segments[:-1]) + "/p"
+        return pid, normalized_path, parse_qsl(query_str, keep_blank_values=True)
+
+    def _filter_variants(
+        self, query: list[tuple[str, str]]
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        return self._filter_variant_params(
+            query,
+            variant_keys=_CARREFOUR_VARIANT_KEYS,
+            value_validator=_CARREFOUR_VARIANT_VAL_RE.fullmatch,
+            dedup_as_removed=True,
+        )
+
+    def product_identity(self, url: str) -> str | None:
+        """Return product id (with retained variant params) for an in-scope product link."""
+        found = self._identify(url)
+        if found is None:
+            return None
+        pid, _, query = found
+        kept, _ = self._filter_variants(query)
+        return f"{pid}?{urlencode(kept)}" if kept else pid
+
+    def clean_url(self, url: str) -> str:
+        """Normalize an in-scope product URL and strip tracking/noise query parameters."""
+        found = self._identify(url)
+        if found is None:
+            return super().clean_url(url)
+        _, normalized_path, query = found
+        kept, removed = self._filter_variants(query)
+        result = urlunsplit(("https", "www.carrefour.es", normalized_path, urlencode(kept), ""))
+        self._log_url_cleaned(removed, url_domain="carrefour")
+        return result
+
+
 # Always-on rules, consulted before snapshot rules so an external rules file cannot drop them.
 _BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
     AmazonEsRule(),
@@ -1480,6 +1580,7 @@ _BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
     ZalandoRule(),
     LegoRule(),
     AppleRule(),
+    CarrefourRule(),
 )
 
 _DEFAULT_RULES: tuple[MarketplaceRule, ...] = (
@@ -1612,6 +1713,7 @@ __all__ = [
     "AppleRule",
     "AvitoRule",
     "BaseMarketplaceRule",
+    "CarrefourRule",
     "ConfiguredMarketplaceRule",
     "DecathlonRule",
     "ElCorteInglesRule",
