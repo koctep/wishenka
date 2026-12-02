@@ -1,0 +1,33 @@
+# Synthetic fixture (WISHENKA-415): hand-written, not recorded from the live site.
+version: 1
+marketplace: pccomponentes
+scenario: product
+interactions:
+  - recorded_at: "2026-12-02T00:00:00Z"
+    request:
+      method: GET
+      uri: https://www.pccomponentes.com/portatil-alurin-flex-advance-amd-ryzen-5-7430
+      headers: {}
+      body: null
+    response:
+      status:
+        code: 200
+        message: OK
+      http_version: HTTP/1.1
+      headers:
+        content-type:
+          - text/html; charset=utf-8
+      body:
+        string: |
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="utf-8">
+            <title>Portátil Alurin Flex Advance AMD Ryzen 5 7430 - PcComponentes</title>
+            <meta property="og:title" content="Portátil Alurin Flex Advance AMD Ryzen 5 7430">
+            <meta property="og:site_name" content="PcComponentes">
+            <meta property="og:image" content="https://plain.example/portatil.jpg">
+            <script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Portátil Alurin Flex Advance AMD Ryzen 5 7430","offers":{"@type":"Offer","url":"https://www.pccomponentes.com/portatil-alurin-flex-advance-amd-ryzen-5-7430","price":"599.99","priceCurrency":"EUR"}}</script>
+          </head>
+          <body></body>
+          </html>

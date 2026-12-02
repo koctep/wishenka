@@ -625,6 +625,7 @@ class MiraviaRule(BaseMarketplaceRule):
         )
 
 
+_BAD_PATH_RE = re.compile(r"\\|%(?![0-9A-Fa-f]{2})|%(?:[01][0-9A-Fa-f]|7[Ff])")
 _ELCORTEINGLES_HOSTS = frozenset({"elcorteingles.es", "www.elcorteingles.es"})
 _ELCORTEINGLES_VARIANT_KEYS = (
     "seller",
@@ -640,7 +641,37 @@ _ELCORTEINGLES_VARIANT_VAL_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _ELCORTEINGLES_RETAIL_RE = re.compile(r"^A(?P<id>[0-9]{6,20})(?:-[A-Za-z0-9_.~%-]+)?\Z")
 _ELCORTEINGLES_MP_RE = re.compile(r"^MP_(?P<id>[A-Za-z0-9_]{4,40})(?:-[A-Za-z0-9_.~%-]+)?\Z")
 _ELCORTEINGLES_SUPER_RE = re.compile(r"^(?P<id>[0-9]{8,20})(?:-[A-Za-z0-9_.~%-]+)?\Z")
-_ELCORTEINGLES_BAD_PATH_RE = re.compile(r"\\|%(?![0-9A-Fa-f]{2})|%(?:[01][0-9A-Fa-f]|7[Ff])")
+
+
+def _parse_safe_path_url(
+    rule: BaseMarketplaceRule,
+    url: str,
+) -> tuple[list[str], bool, str] | None:
+    """Validate URL safety and return (segments, trailing_slash, query) or None."""
+    raw = (url or "").strip()
+    if not raw or len(raw) > 4096 or not re.fullmatch(r"[\x21-\x7e]+", raw):
+        return None
+    parts = rule._parse_allowed_url(raw, parse_fn=urlparse)
+    if (
+        parts is None
+        or parts.scheme not in {"http", "https"}
+        or parts.port is not None
+        or (isinstance(parts, ParseResult) and parts.params)
+    ):
+        return None
+    path = parts.path
+    if not path.startswith("/") or path == "/" or _BAD_PATH_RE.search(path):
+        return None
+    trailing_slash = path.endswith("/")
+    trimmed = path[1:-1] if trailing_slash else path[1:]
+    segments = trimmed.split("/")
+    for segment in segments:
+        if not segment:
+            return None
+        decoded = unquote_to_bytes(segment)
+        if b".." in decoded or decoded == b"." or b"/" in decoded or b"\\" in decoded:
+            return None
+    return segments, trailing_slash, parts.query
 
 
 class ElCorteInglesRule(BaseMarketplaceRule):
@@ -657,29 +688,10 @@ class ElCorteInglesRule(BaseMarketplaceRule):
 
     def _identify(self, url: str) -> tuple[str, str, list[tuple[str, str]]] | None:
         """Return (product id, normalized path, query tuples) for an in-scope product link."""
-        raw = (url or "").strip()
-        if not raw or len(raw) > 4096 or not re.fullmatch(r"[\x21-\x7e]+", raw):
+        parsed = _parse_safe_path_url(self, url)
+        if parsed is None:
             return None
-        parts = self._parse_allowed_url(raw, parse_fn=urlparse)
-        if (
-            parts is None
-            or parts.scheme not in {"http", "https"}
-            or parts.port is not None
-            or (isinstance(parts, ParseResult) and parts.params)
-        ):
-            return None
-        path = parts.path
-        if not path.startswith("/") or path == "/" or _ELCORTEINGLES_BAD_PATH_RE.search(path):
-            return None
-        trailing_slash = path.endswith("/")
-        trimmed = path[1:-1] if trailing_slash else path[1:]
-        segments = trimmed.split("/")
-        for segment in segments:
-            if not segment:
-                return None
-            decoded = unquote_to_bytes(segment)
-            if b".." in decoded or decoded == b"." or b"/" in decoded or b"\\" in decoded:
-                return None
+        segments, trailing_slash, query_str = parsed
         last = segments[-1]
         pid: str | None = None
         if match := _ELCORTEINGLES_RETAIL_RE.fullmatch(last):
@@ -693,7 +705,7 @@ class ElCorteInglesRule(BaseMarketplaceRule):
         if pid is None:
             return None
         normalized_path = "/" + "/".join(segments) + ("/" if trailing_slash else "")
-        return pid, normalized_path, parse_qsl(parts.query, keep_blank_values=True)
+        return pid, normalized_path, parse_qsl(query_str, keep_blank_values=True)
 
     def _filter_variants(
         self, query: list[tuple[str, str]]
@@ -726,6 +738,124 @@ class ElCorteInglesRule(BaseMarketplaceRule):
         return result
 
 
+_PCCOMPONENTES_HOSTS = frozenset({"pccomponentes.com", "www.pccomponentes.com"})
+_PCCOMPONENTES_VARIANT_KEYS = (
+    "offer",
+    "offer_id",
+    "seller",
+    "seller_id",
+    "variant",
+    "sku",
+    "sku_id",
+    "color",
+    "size",
+    "talla",
+    "config",
+    "id",
+)
+_PCCOMPONENTES_VARIANT_VAL_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_PCCOMPONENTES_CONFIG_ID_RE = re.compile(r"^(?P<id>[A-Za-z0-9_-]{4,64})\Z")
+_PCCOMPONENTES_SLUG_RE = re.compile(r"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+){2,}\Z")
+_PCCOMPONENTES_NON_PRODUCT_SLUGS = frozenset(
+    {
+        "buscar",
+        "search",
+        "configurador",
+        "ofertas",
+        "carrito",
+        "checkout",
+        "login",
+        "registro",
+        "mi-cuenta",
+        "ayuda",
+        "soporte",
+        "contacto",
+        "blog",
+        "quienes-somos",
+        "condiciones",
+        "privacidad",
+        "cookies",
+        "aviso-legal",
+        "marcas",
+        "vendedores",
+        "outlet",
+        "reacondicionados",
+        "black-friday",
+        "pc-days",
+    }
+)
+
+
+class PcComponentesRule(BaseMarketplaceRule):
+    """Product recognition and tracking cleanup for PcComponentes."""
+
+    domains: tuple[str, ...] = ("pccomponentes.com",)
+    store_name: str = "PcComponentes"
+    store_icon_url: str | None = None
+    store_name_overrides_page: bool = True
+    strict_pricing: bool = True
+    requires_product_url: bool = True
+    exact_domain_match: bool = True
+    allowed_hosts: frozenset[str] | None = _PCCOMPONENTES_HOSTS
+
+    def _identify(self, url: str) -> tuple[str, str, list[tuple[str, str]]] | None:
+        """Return (product id, normalized path, query tuples) for an in-scope product link."""
+        parsed = _parse_safe_path_url(self, url)
+        if parsed is None:
+            return None
+        segments, trailing_slash, query_str = parsed
+        pid: str | None = None
+        if (
+            len(segments) == 2
+            and segments[0].lower() == "configurador"
+            and (match := _PCCOMPONENTES_CONFIG_ID_RE.fullmatch(segments[1]))
+        ):
+            pid = f"cfg:{match.group('id')}"
+        elif len(segments) == 1:
+            slug = segments[0]
+            if (
+                slug.lower() not in _PCCOMPONENTES_NON_PRODUCT_SLUGS
+                and _PCCOMPONENTES_SLUG_RE.fullmatch(slug)
+            ):
+                pid = f"slug:{slug.lower()}"
+        if pid is None:
+            return None
+        normalized_path = "/" + "/".join(segments) + ("/" if trailing_slash else "")
+        return pid, normalized_path, parse_qsl(query_str, keep_blank_values=True)
+
+    def _filter_variants(
+        self, query: list[tuple[str, str]]
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        return self._filter_variant_params(
+            query,
+            variant_keys=_PCCOMPONENTES_VARIANT_KEYS,
+            value_validator=_PCCOMPONENTES_VARIANT_VAL_RE.fullmatch,
+            dedup_as_removed=True,
+        )
+
+    def product_identity(self, url: str) -> str | None:
+        """Return product id (with retained variant params) for an in-scope product link."""
+        found = self._identify(url)
+        if found is None:
+            return None
+        pid, _, query = found
+        kept, _ = self._filter_variants(query)
+        return f"{pid}?{urlencode(kept)}" if kept else pid
+
+    def clean_url(self, url: str) -> str:
+        """Normalize an in-scope product URL and strip tracking/noise query parameters."""
+        found = self._identify(url)
+        if found is None:
+            return super().clean_url(url)
+        _, normalized_path, query = found
+        kept, removed = self._filter_variants(query)
+        result = urlunsplit(
+            ("https", "www.pccomponentes.com", normalized_path, urlencode(kept), "")
+        )
+        self._log_url_cleaned(removed, url_domain="pccomponentes")
+        return result
+
+
 # Always-on rules, consulted before snapshot rules so an external rules file cannot drop them.
 _BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
     AmazonEsRule(),
@@ -733,6 +863,7 @@ _BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
     TemuRule(),
     MiraviaRule(),
     ElCorteInglesRule(),
+    PcComponentesRule(),
 )
 
 _DEFAULT_RULES: tuple[MarketplaceRule, ...] = (
@@ -871,6 +1002,7 @@ __all__ = [
     "MegamarketRule",
     "MiraviaRule",
     "OzonRule",
+    "PcComponentesRule",
     "TemuRule",
     "WildberriesRule",
     "YandexMarketRule",
