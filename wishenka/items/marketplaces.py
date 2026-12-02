@@ -1031,6 +1031,87 @@ class DecathlonRule(BaseMarketplaceRule):
         return result
 
 
+_IKEA_HOSTS = frozenset({"ikea.com", "www.ikea.com"})
+_IKEA_PRODUCT_RE = re.compile(r"(?:[A-Za-z0-9_.~%-]+-)?(?P<id>[sS]?\d{8})")
+_IKEA_VARIANT_KEYS = (
+    "variant",
+    "color",
+    "colour",
+    "size",
+    "talla",
+    "sku",
+    "sku_id",
+    "article",
+    "offer",
+    "offer_id",
+    "id",
+)
+_IKEA_VARIANT_VAL_RE = re.compile(r"[A-Za-z0-9_. -]{1,64}")
+
+
+class IkeaRule(BaseMarketplaceRule):
+    """Product recognition and tracking cleanup for IKEA Spain (ikea.com/es/es)."""
+
+    domains: tuple[str, ...] = ("ikea.com",)
+    store_name: str = "IKEA"
+    store_icon_url: str | None = None
+    store_name_overrides_page: bool = True
+    strict_pricing: bool = True
+    requires_product_url: bool = True
+    exact_domain_match: bool = True
+    allowed_hosts: frozenset[str] | None = _IKEA_HOSTS
+
+    def _identify(self, url: str) -> tuple[str, str, list[tuple[str, str]]] | None:
+        """Return (product id, normalized path, query tuples) for an in-scope product link."""
+        parsed = _parse_safe_path_url(self, url)
+        if parsed is None:
+            return None
+        segments, _, query_str = parsed
+        if not (
+            len(segments) == 4
+            and segments[0].lower() == "es"
+            and segments[1].lower() == "es"
+            and segments[2].lower() == "p"
+        ):
+            return None
+        match = _IKEA_PRODUCT_RE.fullmatch(segments[3])
+        if match is None:
+            return None
+        pid = f"ikea:{match.group('id').lower()}"
+        normalized_path = f"/es/es/p/{segments[3]}/"
+        return pid, normalized_path, parse_qsl(query_str, keep_blank_values=True)
+
+    def _filter_variants(
+        self, query: list[tuple[str, str]]
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        return self._filter_variant_params(
+            query,
+            variant_keys=_IKEA_VARIANT_KEYS,
+            value_validator=_IKEA_VARIANT_VAL_RE.fullmatch,
+            dedup_as_removed=True,
+        )
+
+    def product_identity(self, url: str) -> str | None:
+        """Return product id (with retained variant params) for an in-scope product link."""
+        found = self._identify(url)
+        if found is None:
+            return None
+        pid, _, query = found
+        kept, _ = self._filter_variants(query)
+        return f"{pid}?{urlencode(kept)}" if kept else pid
+
+    def clean_url(self, url: str) -> str:
+        """Normalize an in-scope product URL and strip tracking/noise query parameters."""
+        found = self._identify(url)
+        if found is None:
+            return super().clean_url(url)
+        _, normalized_path, query = found
+        kept, removed = self._filter_variants(query)
+        result = urlunsplit(("https", "www.ikea.com", normalized_path, urlencode(kept), ""))
+        self._log_url_cleaned(removed, url_domain="ikea")
+        return result
+
+
 # Always-on rules, consulted before snapshot rules so an external rules file cannot drop them.
 _BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
     AmazonEsRule(),
@@ -1041,6 +1122,7 @@ _BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
     PcComponentesRule(),
     MediaMarktRule(),
     DecathlonRule(),
+    IkeaRule(),
 )
 
 _DEFAULT_RULES: tuple[MarketplaceRule, ...] = (
@@ -1175,6 +1257,7 @@ __all__ = [
     "ConfiguredMarketplaceRule",
     "DecathlonRule",
     "ElCorteInglesRule",
+    "IkeaRule",
     "MarketplaceRegistry",
     "MarketplaceRule",
     "MediaMarktRule",
