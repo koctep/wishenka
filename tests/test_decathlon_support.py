@@ -414,3 +414,102 @@ async def test_synthetic_product_cassette() -> None:
 )
 def test_existing_marketplace_rules_remain_active(url: str) -> None:
     assert MarketplaceRegistry.get_rule(url) is not None
+
+
+# 7. New /es/p/<slug>/<id>/c<variant> format (WISHENKA-483) --------------------
+
+NEW_VARIANT_PATH = "/es/p/botas-calidas-de-senderismo-impermeables-hombre-mh500-negro/335920/c3"
+NEW_VARIANT_URL = BASE + NEW_VARIANT_PATH
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected", "expect_variant"),
+    [
+        (
+            f"http://decathlon.es{NEW_VARIANT_PATH}?utm_source=ig&fbclid=1#frag",
+            NEW_VARIANT_URL,
+            True,
+        ),
+        (
+            f"{BASE}/p/botas-senderismo-mh500/335920/c3?utm_medium=cpc",
+            f"{BASE}/p/botas-senderismo-mh500/335920/c3",
+            True,
+        ),
+        (
+            f"{BASE}/es/p/botas-senderismo-mh500/335920?utm_source=x",
+            f"{BASE}/es/p/botas-senderismo-mh500/335920",
+            False,
+        ),
+        (
+            f"{BASE}/p/botas-senderismo-mh500/335920?gclid=1",
+            f"{BASE}/p/botas-senderismo-mh500/335920",
+            False,
+        ),
+    ],
+)
+def test_new_format_clean_url_and_product_identity(
+    raw: str, expected: str, expect_variant: bool
+) -> None:
+    clean = MarketplaceRegistry.clean_url(raw)
+    assert clean == expected
+    rule = MarketplaceRegistry.get_rule(raw)
+    rule_cls = getattr(marketplaces, "DecathlonRule", None)
+    assert rule_cls is not None
+    assert isinstance(rule, rule_cls)
+    pid = rule.product_identity(raw)
+    assert pid is not None
+    assert pid == rule.product_identity(clean)
+    assert "335920" in pid
+    if expect_variant:
+        assert "c3" in pid
+
+
+def test_new_format_product_identity_preserves_id_and_variant() -> None:
+    rule = MarketplaceRegistry.get_rule(NEW_VARIANT_URL)
+    rule_cls = getattr(marketplaces, "DecathlonRule", None)
+    assert rule_cls is not None
+    assert isinstance(rule, rule_cls)
+    pid = rule.product_identity(NEW_VARIANT_URL)
+    assert pid is not None
+    assert "335920" in pid
+    assert "c3" in pid
+    other_id = f"{BASE}/es/p/botas-senderismo-mh500/999999/c3"
+    other_var = f"{BASE}/es/p/botas-senderismo-mh500/335920/c4"
+    variantless = f"{BASE}/es/p/botas-senderismo-mh500/335920"
+    assert pid != rule.product_identity(other_id)
+    assert pid != rule.product_identity(other_var)
+    assert pid != rule.product_identity(variantless)
+
+
+@pytest.mark.asyncio
+async def test_new_format_fetch_preview_extracts_metadata() -> None:
+    html = _html(_offer("89,99 €", url=NEW_VARIANT_URL))
+    result = await _preview(NEW_VARIANT_URL, {NEW_VARIANT_URL: _ok(html)})
+    assert result.is_fallback is False
+    assert result.url == NEW_VARIANT_URL
+    assert result.title == "Tienda de campana trekking 2 plazas MT900"
+    assert result.price == 89.99
+    assert result.currency == "EUR"
+    assert result.image_url == "https://plain.example/tienda.jpg"
+    assert result.store_name == "Decathlon"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target",
+    [
+        f"{BASE}/es/p/botas-senderismo-mh500/999999/c3",
+        f"{BASE}/es/p/botas-senderismo-mh500/335920/c4",
+        f"{BASE}/es/p/botas-senderismo-mh500/335920",
+        f"{BASE}/p/botas-senderismo-mh500/335920",
+    ],
+)
+async def test_new_format_redirect_substitution_is_rejected(target: str) -> None:
+    result = await _preview(
+        NEW_VARIANT_URL,
+        {NEW_VARIANT_URL: (302, {"location": target}, b""), target: _ok(_html(_offer()))},
+    )
+    assert result.is_fallback is True
+    assert result.fallback_reason == "redirected_off_product"
+    assert result.price is None
+    assert result.currency == DEFAULT_CURRENCY

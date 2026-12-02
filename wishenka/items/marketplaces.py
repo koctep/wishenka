@@ -944,6 +944,8 @@ class MediaMarktRule(BaseMarketplaceRule):
 _DECATHLON_HOSTS = frozenset({"decathlon.es", "www.decathlon.es"})
 _DECATHLON_SLUG_RE = re.compile(r"[A-Za-z0-9_.~%-]+")
 _DECATHLON_PRODUCT_RE = re.compile(r"R-p-(?P<id>[A-Za-z0-9_-]{4,32})")
+_DECATHLON_NEW_ID_RE = re.compile(r"(?P<id>\d{4,16})")
+_DECATHLON_NEW_VARIANT_RE = re.compile(r"[cC](?P<variant>\d{1,8})")
 _DECATHLON_VARIANT_KEYS = (
     "mc",
     "c",
@@ -974,6 +976,27 @@ class DecathlonRule(BaseMarketplaceRule):
     exact_domain_match: bool = True
     allowed_hosts: frozenset[str] | None = _DECATHLON_HOSTS
 
+    @staticmethod
+    def _extract_pid(tail: list[str]) -> str | None:
+        """Extract canonical product identity from segments following `/es/p` or `/p`."""
+        if len(tail) not in (2, 3):
+            return None
+        if _DECATHLON_SLUG_RE.fullmatch(tail[0]) is None:
+            return None
+        if len(tail) == 3 and tail[1] == "_":
+            match = _DECATHLON_PRODUCT_RE.fullmatch(tail[2])
+            return f"dec:{match.group('id')}" if match is not None else None
+        id_match = _DECATHLON_NEW_ID_RE.fullmatch(tail[1])
+        if id_match is None:
+            return None
+        pid = f"dec:{id_match.group('id')}"
+        if len(tail) == 2:
+            return pid
+        var_match = _DECATHLON_NEW_VARIANT_RE.fullmatch(tail[2])
+        if var_match is None:
+            return None
+        return f"{pid}:c{var_match.group('variant')}"
+
     def _identify(self, url: str) -> tuple[str, str, list[tuple[str, str]]] | None:
         """Return (product id, normalized path, query tuples) for an in-scope product link."""
         parsed = _parse_safe_path_url(self, url)
@@ -982,21 +1005,15 @@ class DecathlonRule(BaseMarketplaceRule):
         segments, trailing_slash, query_str = parsed
         if trailing_slash:
             return None
-        is_es_product = (
-            len(segments) == 5
-            and segments[0].lower() == "es"
-            and segments[1].lower() == "p"
-            and segments[3] == "_"
-        )
-        is_short_product = len(segments) == 4 and segments[0].lower() == "p" and segments[2] == "_"
-        if not (is_es_product or is_short_product):
+        if len(segments) >= 2 and segments[0].lower() == "es" and segments[1].lower() == "p":
+            tail = segments[2:]
+        elif segments and segments[0].lower() == "p":
+            tail = segments[1:]
+        else:
             return None
-        if _DECATHLON_SLUG_RE.fullmatch(segments[-3]) is None:
+        pid = self._extract_pid(tail)
+        if pid is None:
             return None
-        match = _DECATHLON_PRODUCT_RE.fullmatch(segments[-1])
-        if match is None:
-            return None
-        pid = f"dec:{match.group('id')}"
         normalized_path = "/" + "/".join(segments)
         return pid, normalized_path, parse_qsl(query_str, keep_blank_values=True)
 
