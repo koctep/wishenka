@@ -1183,6 +1183,83 @@ class ZaraRule(BaseMarketplaceRule):
         return result
 
 
+_ZALANDO_HOSTS = frozenset({"zalando.es", "www.zalando.es"})
+_ZALANDO_PRODUCT_RE = re.compile(
+    r"(?:[A-Za-z0-9_.~%-]+-)?"
+    r"(?P<id>(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{6,12}-"
+    r"(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{2,4})\.html"
+)
+_ZALANDO_VARIANT_KEYS = (
+    "size",
+    "talla",
+    "color",
+    "colour",
+    "variant",
+    "sku",
+    "offer",
+    "offer_id",
+)
+_ZALANDO_VARIANT_VAL_RE = re.compile(r"[A-Za-z0-9_. -]{1,64}")
+
+
+class ZalandoRule(BaseMarketplaceRule):
+    """Product recognition and tracking cleanup for Zalando Spain (zalando.es)."""
+
+    domains: tuple[str, ...] = ("zalando.es",)
+    store_name: str = "Zalando"
+    store_icon_url: str | None = None
+    store_name_overrides_page: bool = True
+    strict_pricing: bool = True
+    requires_product_url: bool = True
+    exact_domain_match: bool = True
+    allowed_hosts: frozenset[str] | None = _ZALANDO_HOSTS
+
+    def _identify(self, url: str) -> tuple[str, str, list[tuple[str, str]]] | None:
+        """Return (product id, normalized path, query tuples) for an in-scope product link."""
+        parsed = _parse_safe_path_url(self, url)
+        if parsed is None:
+            return None
+        segments, trailing_slash, query_str = parsed
+        if trailing_slash or len(segments) != 1:
+            return None
+        match = _ZALANDO_PRODUCT_RE.fullmatch(segments[0])
+        if match is None:
+            return None
+        pid = f"zalando:{match.group('id').lower()}"
+        normalized_path = f"/{segments[0]}"
+        return pid, normalized_path, parse_qsl(query_str, keep_blank_values=True)
+
+    def _filter_variants(
+        self, query: list[tuple[str, str]]
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        return self._filter_variant_params(
+            query,
+            variant_keys=_ZALANDO_VARIANT_KEYS,
+            value_validator=_ZALANDO_VARIANT_VAL_RE.fullmatch,
+            dedup_as_removed=True,
+        )
+
+    def product_identity(self, url: str) -> str | None:
+        """Return product id (with retained variant params) for an in-scope product link."""
+        found = self._identify(url)
+        if found is None:
+            return None
+        pid, _, query = found
+        kept, _ = self._filter_variants(query)
+        return f"{pid}?{urlencode(kept)}" if kept else pid
+
+    def clean_url(self, url: str) -> str:
+        """Normalize an in-scope product URL and strip tracking/noise query parameters."""
+        found = self._identify(url)
+        if found is None:
+            return super().clean_url(url)
+        _, normalized_path, query = found
+        kept, removed = self._filter_variants(query)
+        result = urlunsplit(("https", "www.zalando.es", normalized_path, urlencode(kept), ""))
+        self._log_url_cleaned(removed, url_domain="zalando")
+        return result
+
+
 # Always-on rules, consulted before snapshot rules so an external rules file cannot drop them.
 _BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
     AmazonEsRule(),
@@ -1195,6 +1272,7 @@ _BUILTIN_RULES: tuple[MarketplaceRule, ...] = (
     DecathlonRule(),
     IkeaRule(),
     ZaraRule(),
+    ZalandoRule(),
 )
 
 _DEFAULT_RULES: tuple[MarketplaceRule, ...] = (
@@ -1340,6 +1418,7 @@ __all__ = [
     "TemuRule",
     "WildberriesRule",
     "YandexMarketRule",
+    "ZalandoRule",
     "ZaraRule",
     "clean_url",
 ]

@@ -161,6 +161,15 @@ The `wishenka.items` package and its integration with `wishenka.wishlists` imple
      redirects by `ItemPreviewService` (same-domain `/share/...` links without `/es/<lang>/...-p<id>.html`
      are rejected as `not_a_product_link`). Other Zara hosts, regions, and subdomains are not
      supported and keep their previous behavior.
+   - Supported international store: **Zalando** (`WISHENKA-420`), an always-on built-in rule for
+     exactly two hosts (`zalando.es`, `www.zalando.es`) without ports or credentials that recognizes
+     single-segment `/<slug>-<sku>.html` and `/<sku>.html` paths (rejecting trailing slashes,
+     requiring digits in both `<config>` and `<color>` parts of `<sku>`), keeps an allowlist of
+     variant/offer query parameters (`size`, `talla`, `color`, `colour`, `variant`, `sku`, `offer`,
+     `offer_id`), canonicalizes product links to `https://www.zalando.es/<segment>`, and applies
+     strict price and currency extraction (see sections 2, 5, and 6). External short links on
+     `zln.do` are followed as external redirects by `ItemPreviewService`. Other Zalando hosts,
+     regions, and subdomains are not supported and keep their previous behavior.
    - Resolves canonical store names and platform aliases (e.g. `wb.ru` $\rightarrow$ `Wildberries`, `m.avito.ru` $\rightarrow$ `Авито`).
 3. **Server-Side Request Forgery (SSRF) Defense**:
    - Multi-layered defense-in-depth driven by an immutable [`SSRFPolicy`](file:///home/src/wishenka/items/ssrf.py#L49-L77) resolved from [`Settings`](file:///home/src/wishenka/config.py#L68-L205) (`WISHENKA_SSRF_*` environment variables / `.env`), preventing outbound calls to internal infrastructure, local loops, cloud metadata services, and unroutable addresses:
@@ -301,22 +310,23 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
         when `removed` is non-empty (using `label or self.store_name` in the log message).
     - **Single-pass `_identify` -> `clean_url` pattern (`WISHENKA-465`)**:
       - `AmazonEsRule`, `AliExpressRule`, `TemuRule`, `MiraviaRule`, `ElCorteInglesRule`,
-        `PcComponentesRule`, `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, and `ZaraRule` all
-        declare `exact_domain_match = True` and `allowed_hosts` (`_AMAZON_ES_HOSTS`,
-        `_ALIEXPRESS_HOSTS`, `_TEMU_HOSTS`, `_MIRAVIA_HOSTS`, `_ELCORTEINGLES_HOSTS`,
-        `_PCCOMPONENTES_HOSTS`, `_MEDIAMARKT_HOSTS`, `_DECATHLON_HOSTS`, `_IKEA_HOSTS`,
-        `_ZARA_HOSTS`).
+        `PcComponentesRule`, `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, `ZaraRule`, and
+        `ZalandoRule` all declare `exact_domain_match = True` and `allowed_hosts`
+        (`_AMAZON_ES_HOSTS`, `_ALIEXPRESS_HOSTS`, `_TEMU_HOSTS`, `_MIRAVIA_HOSTS`,
+        `_ELCORTEINGLES_HOSTS`, `_PCCOMPONENTES_HOSTS`, `_MEDIAMARKT_HOSTS`, `_DECATHLON_HOSTS`,
+        `_IKEA_HOSTS`, `_ZARA_HOSTS`, `_ZALANDO_HOSTS`).
       - `AmazonEsRule.clean_url` delegates authority/host validation, `th`/`psc` variant filtering
         (`dedup_as_removed=False`), and logging to `_parse_allowed_url`, `_filter_variant_params`,
         and `_log_url_cleaned`.
       - `AliExpressRule`, `TemuRule`, `MiraviaRule`, `ElCorteInglesRule`, `PcComponentesRule`,
-        `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, and `ZaraRule` each implement a single-pass
-        `_identify(url)` helper returning the parsed product identity together with the query/path
-        state so both `product_identity(url)` and `clean_url(url)` perform one parse and validation
-        pass (`AliExpressRule`, `TemuRule`, `ElCorteInglesRule`, `PcComponentesRule`,
-        `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, and `ZaraRule` also use `_parse_allowed_url`,
-        `_filter_variant_params`, and `_log_url_cleaned`; `ElCorteInglesRule`, `PcComponentesRule`,
-        `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, and `ZaraRule` share `_parse_safe_path_url`
+        `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, `ZaraRule`, and `ZalandoRule` each
+        implement a single-pass `_identify(url)` helper returning the parsed product identity
+        together with the query/path state so both `product_identity(url)` and `clean_url(url)`
+        perform one parse and validation pass (`AliExpressRule`, `TemuRule`, `ElCorteInglesRule`,
+        `PcComponentesRule`, `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, `ZaraRule`, and
+        `ZalandoRule` also use `_parse_allowed_url`, `_filter_variant_params`, and
+        `_log_url_cleaned`; `ElCorteInglesRule`, `PcComponentesRule`, `MediaMarktRule`,
+        `DecathlonRule`, `IkeaRule`, `ZaraRule`, and `ZalandoRule` share `_parse_safe_path_url`
         for URL length, ASCII, scheme/port/params, and path-segment safety validation; `MiraviaRule`
         uses `_log_url_cleaned` and still shares `_temu_slug_is_safe` with `TemuRule`, tracked for
         renaming in `WISHENKA-471`).
@@ -721,6 +731,49 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - **Logging**: when parameters are removed, `marketplace_url_cleaned` is logged with
       `url_domain="zara"`, `removed_params_count`, and `removed_keys`.
     - **Idempotence**: cleaning an already canonical link returns it unchanged.
+  - **Zalando (`ZalandoRule`, `WISHENKA-420`)**: `("zalando.es",)`, store name `"Zalando"`,
+    `store_name_overrides_page = True`, `strict_pricing = True`, `requires_product_url = True`,
+    `exact_domain_match = True`,
+    `allowed_hosts = _ZALANDO_HOSTS = frozenset({"zalando.es", "www.zalando.es"})`. Like the other
+    built-in rules, it is not part of `_DEFAULT_RULES` (see *Always-on built-in rules* below).
+    - **Hosts (exactly two)**: `zalando.es` and `www.zalando.es` (case-insensitive), with no port
+      and no credentials (`exact_domain_match=True` and `allowed_hosts` enforced via
+      `_parse_allowed_url` / `matches_host`). Any other subdomain (including `m.zalando.es`,
+      `static.ztat.net`), trailing-dot host, other regional TLD (`zalando.de`, `zalando.fr`,
+      `zalando.co.uk`, `zalando.it`), or URL with a port or credentials is out of scope and keeps
+      generic behavior.
+    - **Accepted inputs & path validation (shared `_parse_safe_path_url`)**:
+      - Reuses `_parse_safe_path_url(self, url)` (same length `<= 4096`, printable ASCII,
+        `http`/`https`, no port, no `;params`, and safe segment checks as `ElCorteInglesRule`,
+        `PcComponentesRule`, `MediaMarktRule`, `DecathlonRule`, `IkeaRule`, and `ZaraRule`),
+        rejecting trailing slashes and multi-segment paths (`if trailing_slash or len(segments) != 1: return None`).
+      - Recognized path shape: `/<slug>-<sku>.html` or `/<sku>.html`, where `segments[0]` matches
+        `_ZALANDO_PRODUCT_RE`
+        `(?:[A-Za-z0-9_.~%-]+-)?(?P<id>(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{6,12}-(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{2,4})\.html`
+        (requiring at least one digit in both `<config>` and `<color>` parts of `<sku>`).
+        Category/editorial paths (`/ropa-hombre/`, `/outfits/...`) are not matched; identity is
+        `zalando:<sku>` lowercased (e.g. `zalando:ni112o0bt-a11`).
+    - **Variant allowlist & canonicalization**:
+      - Only allowlisted keys (`_ZALANDO_VARIANT_KEYS`: `size`, `talla`, `color`, `colour`,
+        `variant`, `sku`, `offer`, `offer_id`, matched case-insensitively in
+        `_ZALANDO_VARIANT_KEYS` declaration order) whose values match `_ZALANDO_VARIANT_VAL_RE`
+        (`[A-Za-z0-9_. -]{1,64}`) survive; duplicate keys are deduplicated (`dedup_as_removed=True`)
+        and all other parameters (`wmc`, `opc`, `utm_*`, `gclid`, `fbclid`, etc.) are stripped.
+      - Canonicalizes in-scope product links to
+        `https://www.zalando.es/<segment>[?<kept>]` (scheme forced to `https`, host forced to
+        `www.zalando.es`, fragment dropped).
+    - **Short-link redirects (`zln.do`)**: `zln.do` is not added to `ZalandoRule`;
+      `ItemPreviewService` treats it as an external URL (`source_id is None`), fetches it through
+      the SSRF-safe fetcher, follows HTTP redirects to `https://www.zalando.es/<segment>`, and
+      derives `store_name="Zalando"` from the final URL.
+    - **Product identity**: `product_identity` returns `f"{pid}?{urlencode(kept)}"` when variant
+      parameters are retained, otherwise `pid`, and `None` for any non-matching or invalid URL.
+    - **Generic fallback**: a link on `zalando.es` / `www.zalando.es` without a recognized product
+      path, with a trailing slash, with credentials, or with a malformed port falls back to
+      `super().clean_url(url)` and degrades with `not_a_product_link` before network I/O.
+    - **Logging**: when parameters are removed, `marketplace_url_cleaned` is logged with
+      `url_domain="zalando"`, `removed_params_count`, and `removed_keys`.
+    - **Idempotence**: cleaning an already canonical link returns it unchanged.
 - **External Rules Schema & Hot-Reload Manager ([`wishenka/items/rules_config.py`](file:///home/src/wishenka/items/rules_config.py))**:
   - **Pydantic v2 Schemas** (`ConfigDict(frozen=True, extra="forbid")`):
     - [`MarketplaceRulesFileConfig`](file:///home/src/wishenka/items/rules_config.py#L168-L177): `version: Literal[1] = 1`, `tracking: TrackingConfig`, `marketplaces: tuple[MarketplaceRuleConfig, ...]` (defaults to `DEFAULT_MARKETPLACE_CONFIGS`).
@@ -734,16 +787,16 @@ Handles marketplace-specific store identification, URL cleaning, affiliate track
     - `configure(path)` loads initial rules (or resets to defaults when `path` is `None`/blank). `reload_if_changed()` compares `(st_mtime_ns, st_size, st_ino)` via `os.stat` (skipping unchanged files and repeated failed stat signatures), and `reload()` forces a reload.
     - Fault tolerance: on `OSError`, `yaml.YAMLError`, `json.JSONDecodeError`, `ValueError`, or `ValidationError`, preserves the last valid `MarketplaceRulesSnapshot` (or built-in defaults on initial load failure) and logs `marketplace_rules_load_failed` / `marketplace_rules_reload_failed`.
 - **Always-on built-in rules (`_BUILTIN_RULES`)**:
-  - `_BUILTIN_RULES = (AmazonEsRule(), AliExpressRule(), TemuRule(), MiraviaRule(), ElCorteInglesRule(), PcComponentesRule(), MediaMarktRule(), DecathlonRule(), IkeaRule(), ZaraRule())`
+  - `_BUILTIN_RULES = (AmazonEsRule(), AliExpressRule(), TemuRule(), MiraviaRule(), ElCorteInglesRule(), PcComponentesRule(), MediaMarktRule(), DecathlonRule(), IkeaRule(), ZaraRule(), ZalandoRule())`
     is consulted by `MarketplaceRegistry.get_rule` before the snapshot rules. It is independent of
     the active `MarketplaceRulesSnapshot`, so `MarketplaceRegistry.configure(path)` with an external
     rules file, a reload or a failed reload cannot remove Amazon.es, AliExpress, Temu, Miravia,
-    El Corte Inglés, PcComponentes, MediaMarkt, Decathlon, IKEA or Zara support. The rules are not configurable
+    El Corte Inglés, PcComponentes, MediaMarkt, Decathlon, IKEA, Zara or Zalando support. The rules are not configurable
     through the external file (hosts, parameter allowlists/denylists, path patterns and store names
     are constants in the code).
   - Because the built-in rules are consulted first, an external file entry that lists
     `amazon.es`, `aliexpress.com`, `temu.com`, `miravia.es`, `elcorteingles.es`,
-    `pccomponentes.com`, `mediamarkt.es`, `decathlon.es`, `ikea.com` or `zara.com` never takes precedence over them.
+    `pccomponentes.com`, `mediamarkt.es`, `decathlon.es`, `ikea.com`, `zara.com` or `zalando.es` never takes precedence over them.
 - **Registry [`MarketplaceRegistry`](file:///home/src/wishenka/items/marketplaces.py#L205-L281)**:
   - Facade over `_default_manager` providing `get_manager()`, `configure(path)`, `reload()`, `reload_if_changed()`, `reset_to_defaults()`, `register(rule)` (appends in-process extra rules preserved across snapshot reloads), `get_rule(url_or_domain)`, `clean_url(url)`, and `derive_store_name(url_or_domain)`.
   - Logs `marketplace_rule_matched` (at `DEBUG`) upon successful rule dispatch.
@@ -1592,7 +1645,7 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
     into an explicit non-network `PreviewTransportConfig`. Normal preview still validates DNS.
     Recording and refresh use a separate pinned direct path and reject custom recorder transports.
 - **Reference Marketplace Cassette Catalog (`tests/cassettes/marketplaces/`)**:
-  - Contains 30 reference YAML cassettes: 10 sanitized cassettes covering the top-5 Russian marketplaces and 20 synthetic cassettes (Amazon.es, AliExpress, Temu, Miravia, El Corte Inglés, PcComponentes, MediaMarkt, Decathlon, IKEA, and Zara, 2 each), across two scenarios (`product` and `antibot`) for 15 stores:
+  - Contains 32 reference YAML cassettes: 10 sanitized cassettes covering the top-5 Russian marketplaces and 22 synthetic cassettes (Amazon.es, AliExpress, Temu, Miravia, El Corte Inglés, PcComponentes, MediaMarkt, Decathlon, IKEA, Zara, and Zalando, 2 each), across two scenarios (`product` and `antibot`) for 16 stores:
     - **Ozon**: `ozon_product.yaml` (`200 OK` JSON-LD `Product` + OpenGraph), `ozon_antibot.yaml` (`403 Forbidden` Cloudflare / «Доступ ограничен»).
     - **Wildberries**: `wildberries_product.yaml` (`200 OK` JSON-LD `@graph` + `AggregateOffer`), `wildberries_antibot.yaml` (`403 Forbidden` Qrator / `qrator_jsid` / «Проверка браузера»).
     - **Yandex Market**: `yandex_market_product.yaml` (`200 OK` OpenGraph + JSON-LD), `yandex_market_antibot.yaml` (`200 OK` Yandex SmartCaptcha `<title>Почти готово...</title>` / `smartcaptcha`).
@@ -1608,6 +1661,7 @@ Provides an offline-first, VCR-compatible YAML HTTP recording, sanitization, and
     - **Decathlon** (`WISHENKA-417`, synthetic): `decathlon_product.yaml` (`200 OK`, request `https://www.decathlon.es/es/p/tienda-campana-trekking-mt900/_/R-p-301558`, OpenGraph plus JSON-LD `Product` with `Offer` `price` `"199.99"`, `priceCurrency` `"EUR"`), `decathlon_antibot.yaml` (`403 Forbidden`, request `https://www.decathlon.es/es/p/tienda-campana-trekking-mt900/_/R-p-301558`, `"Access Denied"`). Both are hand-written synthetic fixtures, not recorded from the live site (the real site uses enterprise WAF/anti-bot protection). All redirect, `/p/<slug>/_/R-p-<id>`, variant-allowlist, Spanish EUR pricing, and `200 OK` protection-page cases are built inline in `tests/test_decathlon_support.py`. Do not run `--mode refresh` on them blindly (see *Known limitations of Decathlon support*).
     - **IKEA** (`WISHENKA-418`, synthetic): `ikea_product.yaml` (`200 OK`, request `https://www.ikea.com/es/es/p/billy-libreria-blanco-00263850/`, OpenGraph plus JSON-LD `Product` with `Offer` `price` `"59.99"`, `priceCurrency` `"EUR"`), `ikea_antibot.yaml` (`403 Forbidden`, request `https://www.ikea.com/es/es/p/billy-libreria-blanco-00263850/`, `"Access Denied"`). Both are hand-written synthetic fixtures, not recorded from the live site (the real site uses enterprise WAF/anti-bot protection). All redirect (including `ingka.page.link`), variant-allowlist, Spanish EUR pricing, and `200 OK` protection-page cases are built inline in `tests/test_ikea_support.py`. Do not run `--mode refresh` on them blindly (see *Known limitations of IKEA support*).
     - **Zara** (`WISHENKA-419`, synthetic): `zara_product.yaml` (`200 OK`, request `https://www.zara.com/es/es/camisa-lino-p01234567.html`, OpenGraph plus JSON-LD `Product` with `Offer` `price` `"29.95"`, `priceCurrency` `"EUR"`), `zara_antibot.yaml` (`403 Forbidden`, request `https://www.zara.com/es/es/camisa-lino-p01234567.html`, `"Access Denied"`). Both are hand-written synthetic fixtures, not recorded from the live site (the real site uses enterprise WAF/anti-bot protection). All redirect (including `go.zara`), variant-allowlist (`v1` retained, `v2` stripped), Spanish EUR pricing, and `200 OK` protection-page cases are built inline in `tests/test_zara_support.py`. Do not run `--mode refresh` on them blindly (see *Known limitations of Zara support*).
+    - **Zalando** (`WISHENKA-420`, synthetic): `zalando_product.yaml` (`200 OK`, request `https://www.zalando.es/nike-sportswear-air-max-sneakers-bajos-ni112o0bt-a11.html`, OpenGraph plus JSON-LD `Product` with `Offer` `price` `"79.95"`, `priceCurrency` `"EUR"`), `zalando_antibot.yaml` (`403 Forbidden`, request `https://www.zalando.es/nike-sportswear-air-max-sneakers-bajos-ni112o0bt-a11.html`, `"Access Denied"`). Both are hand-written synthetic fixtures, not recorded from the live site (the real site may apply WAF/anti-bot protection). All redirect (including `zln.do`), variant/offer-allowlist, Spanish EUR pricing, and `200 OK` protection-page cases are built inline in `tests/test_zalando_support.py`. Do not run `--mode refresh` on them blindly (see *Known limitations of Zalando support*).
 - **CLI Audit & Recording Utility (`python -m wishenka.items.cassettes`)**:
   - `--verify` (or `--mode replay`): Verifies all `*.yaml` cassettes in `--cassettes-dir` offline through `ItemPreviewService.fetch_preview`, asserting that `product` cassettes resolve with `is_fallback=False` and `antibot` cassettes degrade gracefully with `is_fallback=True`.
   - `--mode record|refresh --url <url> --output <path>` records or refreshes a cassette
@@ -2803,6 +2857,12 @@ In accordance with security requirements:
 - **Shared marketplace debt**: off-list redirect target body download ([WISHENKA-457](https://pypost.atlassian.net/browse/WISHENKA-457)), opt-in strict pricing ([WISHENKA-458](https://pypost.atlassian.net/browse/WISHENKA-458)), degraded DTO `DEFAULT_CURRENCY` (`RUB`) defaults ([WISHENKA-459](https://pypost.atlassian.net/browse/WISHENKA-459)), and input-validation alignment across older rules ([WISHENKA-462](https://pypost.atlassian.net/browse/WISHENKA-462)).
 - **Tests**: `tests/test_zara_support.py` (`pytest.mark.timeout(15)`, offline `_offline_dns`) covers hosts, `/es/<lang>/<slug>-p<id>.html` paths (`_ZARA_ES_LANGS`, trailing-slash rejection), `v1`/variant allowlist & `v2`/tracking stripping & canonicalization, Spanish EUR pricing & strict pricing drops, `store_name="Zara"`, service wiring, `go.zara` redirects, SSRF blocking, anti-bot degradation, cassettes, and compatibility guards.
 
+### 5l. Known limitations of Zalando support (`WISHENKA-420`)
+- **Unverified live Zalando URLs, `zln.do` redirects, product paths, variant/size/offer query keys, and HTML/JSON-LD markup**: because `zalando.es` may apply WAF/anti-bot protection, both Zalando cassettes (`zalando_product.yaml`, `zalando_antibot.yaml`) are synthetic hand-written fixtures, and the product path rules (`/<slug>-<sku>.html` or `/<sku>.html` via `_ZALANDO_PRODUCT_RE` `(?:[A-Za-z0-9_.~%-]+-)?(?P<id>(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{6,12}-(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{2,4})\.html`, single segment, trailing slash rejected), `_ZALANDO_VARIANT_KEYS` (`size`, `talla`, `color`, `colour`, `variant`, `sku`, `offer`, `offer_id`), `_ZALANDO_VARIANT_VAL_RE` (`[A-Za-z0-9_. -]{1,64}`), and `zln.do` HTTP redirect behavior are not verified against live responses. Unrecognized product paths, multi-segment paths, or `zln.do` short-link pages returning intermediate JS/HTML instead of HTTP 30x redirects degrade safely to `not_a_product_link` or `redirected_off_product`, unlisted query keys or values outside `[A-Za-z0-9_. -]{1,64}` (e.g., `+` or `%`-encoded characters) are stripped, and pages lacking structured data or using JS-rendered pricing degrade to manual entry (`price=None`). Note that `BaseMarketplaceRule._filter_variant_params` canonicalizes retained query parameters in `_ZALANDO_VARIANT_KEYS` declaration order so parameter reordering across redirects does not cause false `redirected_off_product` mismatches. Tracked in [WISHENKA-480](https://pypost.atlassian.net/browse/WISHENKA-480).
+- **No Zalando anti-bot signatures; junk title possible**: no Zalando-specific tokens were added to `CHALLENGE_SIGNATURES` ([WISHENKA-444](https://pypost.atlassian.net/browse/WISHENKA-444), [WISHENKA-445](https://pypost.atlassian.net/browse/WISHENKA-445), [WISHENKA-455](https://pypost.atlassian.net/browse/WISHENKA-455), [WISHENKA-456](https://pypost.atlassian.net/browse/WISHENKA-456)). HTTP `403`/`429`/`503` and existing generic signatures trigger `anti_bot_challenge`, but an HTTP `200 OK` protection page without known generic tokens is parsed as a normal page.
+- **Shared marketplace debt**: off-list redirect target body download ([WISHENKA-457](https://pypost.atlassian.net/browse/WISHENKA-457)), opt-in strict pricing ([WISHENKA-458](https://pypost.atlassian.net/browse/WISHENKA-458)), degraded DTO `DEFAULT_CURRENCY` (`RUB`) defaults ([WISHENKA-459](https://pypost.atlassian.net/browse/WISHENKA-459)), and input-validation alignment across older rules ([WISHENKA-462](https://pypost.atlassian.net/browse/WISHENKA-462)).
+- **Tests**: `tests/test_zalando_support.py` (`pytest.mark.timeout(15)`, offline `_offline_dns`) covers hosts, `/<slug>-<sku>.html` and `/<sku>.html` paths (trailing-slash and multi-segment rejection), variant/offer allowlist & tracking stripping & canonicalization, Spanish EUR pricing & strict pricing drops, `store_name="Zalando"`, service wiring, `zln.do` redirects, SSRF blocking, anti-bot degradation, cassettes, and compatibility guards.
+
 ### 6. Unresolved Product Pricing (`price` is `None`)
 - **Symptom**: Product title and store name are extracted, but `price` is returned as `None`.
 - **Cause**: The remote HTML document loads prices dynamically via client-side JavaScript or hides them in shadow DOM components without standard Schema.org JSON-LD, OpenGraph, or Microdata markup.
@@ -2816,6 +2876,7 @@ In accordance with security requirements:
 - **Decathlon** (`WISHENKA-417`): strict pricing (`strict_pricing=True`, `require_bound_offer=False`). Spanish EUR formats (`12,34 €`, `1.234,56 €`, `1 234,56 €`, `€ 9,99`, `12,34 EUR`, `EUR 12,34`) are parsed; price and currency are both dropped when currency is missing/unrecognized or offers are ambiguous (`strict_price_dropped`, `strict_list_price_ignored`). Degraded DTOs keep `DEFAULT_CURRENCY` (`RUB`) with `price=None` (tracked in `WISHENKA-459`).
 - **IKEA** (`WISHENKA-418`): strict pricing (`strict_pricing=True`, `require_bound_offer=False`). Spanish EUR formats (`12,34 €`, `1.234,56 €`, `1 234,56 €`, `€ 9,99`, `12,34 EUR`, `EUR 12,34`) are parsed; price and currency are both dropped when currency is missing/unrecognized or offers are ambiguous (`strict_price_dropped`, `strict_list_price_ignored`). Degraded DTOs keep `DEFAULT_CURRENCY` (`RUB`) with `price=None` (tracked in `WISHENKA-459`).
 - **Zara** (`WISHENKA-419`): strict pricing (`strict_pricing=True`, `require_bound_offer=False`). Spanish EUR formats (`12,34 €`, `1.234,56 €`, `1 234,56 €`, `€ 9,99`, `12,34 EUR`, `EUR 12,34`) are parsed; price and currency are both dropped when currency is missing/unrecognized or offers are ambiguous (`strict_price_dropped`, `strict_list_price_ignored`). Degraded DTOs keep `DEFAULT_CURRENCY` (`RUB`) with `price=None` (tracked in `WISHENKA-459`).
+- **Zalando** (`WISHENKA-420`): strict pricing (`strict_pricing=True`, `require_bound_offer=False`). Spanish EUR formats (`12,34 €`, `1.234,56 €`, `1 234,56 €`, `€ 9,99`, `12,34 EUR`, `EUR 12,34`) are parsed; price and currency are both dropped when currency is missing/unrecognized or offers are ambiguous (`strict_price_dropped`, `strict_list_price_ignored`). Degraded DTOs keep `DEFAULT_CURRENCY` (`RUB`) with `price=None` (tracked in `WISHENKA-459`).
 - **Resolution**: The user can specify the price manually in the wish creation form. For high-volume stores without server-rendered markup, add store-specific JSON extraction to `wishenka.items.marketplaces`.
 
 ### 7. Upstream Timeout Handling

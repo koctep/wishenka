@@ -1,0 +1,33 @@
+# Synthetic fixture (WISHENKA-420): hand-written, not recorded from the live site.
+version: 1
+marketplace: zalando
+scenario: product
+interactions:
+  - recorded_at: "2026-12-02T00:00:00Z"
+    request:
+      method: GET
+      uri: https://www.zalando.es/nike-sportswear-air-max-sneakers-bajos-ni112o0bt-a11.html
+      headers: {}
+      body: null
+    response:
+      status:
+        code: 200
+        message: OK
+      http_version: HTTP/1.1
+      headers:
+        content-type:
+          - text/html; charset=utf-8
+      body:
+        string: |
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="utf-8">
+            <title>Nike Sportswear Air Max - Zalando</title>
+            <meta property="og:title" content="Nike Sportswear Air Max">
+            <meta property="og:site_name" content="Zalando">
+            <meta property="og:image" content="https://plain.example/air-max.jpg">
+            <script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Nike Sportswear Air Max","offers":{"@type":"Offer","url":"https://www.zalando.es/nike-sportswear-air-max-sneakers-bajos-ni112o0bt-a11.html","price":"79.95","priceCurrency":"EUR"}}</script>
+          </head>
+          <body></body>
+          </html>
